@@ -1,0 +1,201 @@
+MODULE AsyncIO.Net;
+IMPORT A := Async, N := Host.Net, E := Host.Events, IO, S := Net.Status;
+
+CONST
+  Ok* = IO.Ok; End* = IO.End; Again* = IO.WouldBlock; Closed* = IO.Closed;
+  Invalid* = IO.InvalidRange; Failed* = IO.Failed; Busy* = IO.Busy;
+  NoProgress* = IO.NoProgress; ProviderError* = IO.ProviderError;
+  Full* = 16; Stale* = 17; Cleanup* = 18; Delivery* = 19;
+  Read* = 1; Write* = 2; Connecting* = 3; Accepting* = 4;
+
+TYPE
+  Watch = RECORD id, kind, owner: INTEGER; socket: N.Handle END;
+  Poller* = RECORD
+    set: E.Handle; active: BOOLEAN; count: INTEGER;
+    watches: ARRAY A.MaxCapacity OF Watch
+  END;
+  Event* = RECORD key, flags: INTEGER END;
+
+(* Socket options are synchronous and leave existing watches intact. *)
+PROCEDURE SetNoDelay*(VAR stream: N.Handle; enabled: BOOLEAN): INTEGER;
+BEGIN RETURN S.FromHost(N.SetNoDelay(stream, enabled)) END SetNoDelay;
+
+PROCEDURE Open*(VAR p: Poller): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF p.active THEN status := Busy
+  ELSE status := S.FromHost(E.Create(p.set)); p.active := status = Ok
+  END
+RETURN status
+END Open;
+
+PROCEDURE Pending*(VAR p: Poller): INTEGER;
+RETURN p.count
+END Pending;
+
+PROCEDURE Close*(VAR p: Poller): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~p.active THEN status := Closed
+  ELSIF p.count # 0 THEN status := Busy
+  ELSE status := S.FromHost(E.Close(p.set)); p.active := FALSE
+  END
+RETURN status
+END Close;
+
+PROCEDURE Arm*(VAR p: Poller; VAR rt: A.Runtime; VAR socket: N.Handle;
+               kind: INTEGER; VAR future: INTEGER): INTEGER;
+VAR status, interest, id, i: INTEGER; discarded: A.Result;
+BEGIN
+  IF ~p.active THEN status := Closed
+  ELSIF (kind < Read) OR (kind > Accepting) THEN status := Invalid
+  ELSIF p.count = A.MaxCapacity THEN status := Full
+  ELSE
+    status := A.Start(rt,id);
+    IF status = A.Ok THEN
+      IF (kind = Read) OR (kind = Accepting) THEN interest := 1 ELSE interest := 2 END;
+      status := S.FromHost(E.Add(p.set, socket, interest, id));
+      IF status = Ok THEN
+        WHILE p.watches[i].id # 0 DO INC(i) END;
+        p.watches[i].owner := A.Identity(rt);
+        p.watches[i].id := id; p.watches[i].kind := kind;
+        p.watches[i].socket := socket; INC(p.count); future := id
+      ELSE
+        ASSERT(A.Cancel(rt,id) = A.Ok); ASSERT(A.Take(rt,id,discarded) = A.Ok)
+      END
+    ELSIF status = A.Full THEN status := Full
+    ELSIF status = A.Closed THEN status := Closed
+    ELSE status := Invalid
+    END
+  END
+RETURN status
+END Arm;
+
+PROCEDURE Find(VAR p: Poller; id: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  WHILE (i < A.MaxCapacity) & (p.watches[i].id # id) DO INC(i) END;
+  IF (i = A.MaxCapacity) OR (id <= 0) THEN i := -1 END
+RETURN i
+END Find;
+
+PROCEDURE Wait*(VAR p: Poller; timeoutMillis: INTEGER; VAR event: Event): INTEGER;
+VAR status, key, flags: INTEGER;
+BEGIN
+  IF ~p.active THEN status := Closed
+  ELSIF p.count = 0 THEN status := Again
+  ELSE
+    status := S.FromHost(E.Wait(p.set,timeoutMillis,key,flags));
+    IF status = Ok THEN
+      IF Find(p,key) < 0 THEN status := Stale
+      ELSE event.key := key; event.flags := flags
+      END
+    END
+  END
+RETURN status
+END Wait;
+
+PROCEDURE Future*(event: Event): INTEGER; RETURN event.key END Future;
+PROCEDURE Flags*(event: Event): INTEGER; RETURN event.flags END Flags;
+
+PROCEDURE Detach(VAR p: Poller; i: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := S.FromHost(E.Remove(p.set,p.watches[i].socket));
+  p.watches[i].id := 0; DEC(p.count)
+RETURN status
+END Detach;
+
+PROCEDURE Cancel*(VAR p: Poller; VAR rt: A.Runtime; id: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Find(p,id); status := Stale;
+  IF (i >= 0) & (p.watches[i].owner = A.Identity(rt)) THEN
+    IF A.Status(rt,id) = A.Pending THEN
+      IF A.Cancel(rt,id) = A.Ok THEN status := Ok ELSE status := Delivery END
+    END;
+    IF Detach(p,i) # Ok THEN status := Cleanup END
+  END
+RETURN status
+END Cancel;
+
+PROCEDURE Match(VAR p: Poller; VAR rt: A.Runtime; event: Event; kind: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := Find(p,event.key);
+  IF (i >= 0) & ((p.watches[i].owner # A.Identity(rt)) OR
+      (p.watches[i].kind # kind) OR (A.Status(rt,event.key) # A.Pending)) THEN i := -1 END
+RETURN i
+END Match;
+
+(* Keep readiness armed on would-block. Data transfer and notification
+   are separate outcomes. A nonzero n is committed even on cleanup error. *)
+PROCEDURE Publish(VAR p: Poller; VAR rt: A.Runtime; i, status, n: INTEGER): INTEGER;
+VAR outcome, value, id, cleanup: INTEGER;
+BEGIN
+  IF status # Again THEN
+    id := p.watches[i].id; cleanup := Detach(p,i);
+    IF (status = Ok) OR (status = End) THEN outcome := A.Succeeded; value := n
+    ELSE outcome := A.Failed; value := status
+    END;
+    IF A.Resolve(rt,id,outcome,value) # A.Ok THEN status := Delivery
+    ELSIF cleanup # Ok THEN status := Cleanup
+    END
+  END
+RETURN status
+END Publish;
+
+PROCEDURE ReadSome*(VAR p: Poller; VAR rt: A.Runtime; event: Event;
+                    VAR dst: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Match(p,rt,event,Read); n := 0;
+  IF i < 0 THEN status := Stale
+  ELSIF (count <= 0) OR (start < 0) OR (start > LEN(dst)) OR (count > LEN(dst)-start) THEN status := Invalid
+  ELSE
+    status := N.ReadSome(p.watches[i].socket,dst,start,count,n);
+    status := S.Transfer(status, count, TRUE, n);
+    status := Publish(p,rt,i,status,n)
+  END
+RETURN status
+END ReadSome;
+
+PROCEDURE WriteSome*(VAR p: Poller; VAR rt: A.Runtime; event: Event;
+                     src: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Match(p,rt,event,Write); n := 0;
+  IF i < 0 THEN status := Stale
+  ELSIF (count <= 0) OR (start < 0) OR (start > LEN(src)) OR (count > LEN(src)-start) THEN status := Invalid
+  ELSE
+    status := N.WriteSome(p.watches[i].socket,src,start,count,n);
+    status := S.Transfer(status, count, FALSE, n);
+    status := Publish(p,rt,i,status,n)
+  END
+RETURN status
+END WriteSome;
+
+PROCEDURE Finish*(VAR p: Poller; VAR rt: A.Runtime; event: Event): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Match(p,rt,event,Connecting);
+  IF i < 0 THEN status := Stale
+  ELSE
+    status := S.FromHost(N.Finish(p.watches[i].socket));
+    status := Publish(p,rt,i,status,0)
+  END
+RETURN status
+END Finish;
+
+PROCEDURE Accept*(VAR p: Poller; VAR rt: A.Runtime; event: Event; VAR stream: N.Handle): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Match(p,rt,event,Accepting);
+  IF i < 0 THEN status := Stale
+  ELSE
+    status := S.FromHost(N.Accept(stream,p.watches[i].socket));
+    status := Publish(p,rt,i,status,0)
+  END
+RETURN status
+END Accept;
+END AsyncIO.Net.

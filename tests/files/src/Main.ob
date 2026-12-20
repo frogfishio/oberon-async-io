@@ -1,0 +1,78 @@
+MODULE Main;
+IMPORT A := Async, F := AsyncIO.Files, P := Host.Process;
+
+VAR rt, foreign: A.Runtime; first, second: F.Operation;
+    src, dst: ARRAY F.Limit+1 OF BYTE; small: ARRAY 1 OF BYTE;
+
+PROCEDURE Wait(VAR op: F.Operation; id, outcome, value: INTEGER);
+VAR code, n: INTEGER; result: A.Result;
+BEGIN
+  WHILE F.Active(op) & (n < 1000) DO
+    code := F.Poll(op, rt, 10); INC(n);
+    ASSERT((code = A.Ok) OR (code = A.Pending))
+  END;
+  ASSERT(~F.Active(op)); ASSERT(A.Take(rt, id, result) = A.Ok);
+  ASSERT((result.outcome = outcome) & (result.value = value))
+END Wait;
+
+PROCEDURE Client(program: STRING);
+VAR i, n, w, r, previous: INTEGER; result: A.Result;
+BEGIN
+  ASSERT(A.Open(rt, 2) = A.Ok);
+  ASSERT(A.Open(foreign, 2) = A.Ok);
+  w := 57;
+  ASSERT(F.Write(first, rt, program, "output", src, -1, w) = A.Invalid);
+  ASSERT(F.Write(first, rt, program, "output", src, LEN(src), w) = A.Full);
+  ASSERT((w = 57) & (A.Active(rt) = 0));
+  FOR i := 0 TO F.Limit-1 DO src[i] := i MOD 256 END;
+  ASSERT(F.Write(first, rt, program, "output", src, F.Limit, w) = A.Ok);
+  ASSERT(F.Poll(first, foreign, 0) = A.Invalid);
+  ASSERT(F.Active(first) & (A.Status(rt, w) = A.Pending));
+  src[0] := 55;
+  ASSERT(F.Read(second, rt, program, "missing", r) = A.Ok);
+  ASSERT((A.Active(rt) = 2) & F.Active(first) & F.Active(second));
+  Wait(second, r, A.Failed, 3); Wait(first, w, A.Succeeded, F.Limit);
+  ASSERT(F.Read(first, rt, program, "output", r) = A.Ok);
+  Wait(first, r, A.Succeeded, F.Limit);
+  small[0] := 69; n := 88;
+  ASSERT(F.Copy(first, r, small, n) = A.Full); ASSERT((n = 88) & (small[0] = 69));
+  ASSERT(F.Copy(first, r, dst, n) = A.Ok); ASSERT(n = F.Limit);
+  FOR i := 0 TO n-1 DO ASSERT(dst[i] = i MOD 256) END;
+  previous := r;
+  ASSERT(F.Read(first, rt, program, "large", r) = A.Ok);
+  Wait(first, r, A.Failed, F.TooLarge);
+  ASSERT(F.Copy(first, previous, dst, n) = A.Invalid);
+  ASSERT(F.Read(first, rt, program, "output", r) = A.Ok);
+  ASSERT(F.Cancel(first) = A.Ok); Wait(first, r, A.Cancelled, 0);
+  ASSERT(F.Read(first, rt, program, "output", r) = A.Ok);
+  ASSERT(A.Cancel(rt, r) = A.Ok); Wait(first, r, A.Cancelled, 0);
+  ASSERT(F.Read(first, rt, "./absent-helper", "output", r) = A.Ok);
+  Wait(first, r, A.Failed, F.LaunchFailed);
+  ASSERT(F.Write(first, rt, program, "empty", src, 0, w) = A.Ok);
+  Wait(first, w, A.Succeeded, 0);
+  ASSERT(F.Read(first, rt, program, "empty", r) = A.Ok);
+  Wait(first, r, A.Succeeded, 0);
+  ASSERT(F.Read(first, rt, program, "empty", r) = A.Ok);
+  ASSERT(A.Cancel(rt, r) = A.Ok);
+  ASSERT(A.Take(rt, r, result) = A.Ok);
+  ASSERT(F.Poll(first, foreign, 0) = A.Invalid);
+  ASSERT(F.Active(first));
+  i := 0;
+  REPEAT
+    n := F.Poll(first, rt, 10); INC(i)
+  UNTIL (n # A.Pending) OR (i = 1000);
+  ASSERT((n = A.Ok) & ~F.Active(first));
+  ASSERT(A.Shutdown(foreign) = A.Ok);
+  ASSERT((A.Active(rt) = 0) & (A.Shutdown(rt) = A.Ok))
+END Client;
+
+PROCEDURE main(): INTEGER;
+VAR program: STRING; code: INTEGER;
+BEGIN
+  IF P.ArgCount() = 2 THEN code := F.Serve()
+  ELSE
+    ASSERT(P.Arg(0, program) = 0); Client(program)
+  END
+RETURN code
+END main;
+END Main.

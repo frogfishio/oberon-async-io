@@ -1,0 +1,166 @@
+MODULE AsyncIO.Files;
+IMPORT A := Async, W := Workers, F := Host.Files, C := Host.Console, P := Host.Process;
+
+CONST
+  Limit* = W.Limit-3;
+  LaunchFailed* = 100; ProtocolError* = 101; TooLarge* = 102; Interrupted* = 103;
+  HostOk = 0; HostEnd = 1; NoReason = 0;
+  ReadRequest = 1; WriteRequest = 2;
+
+TYPE Operation* = RECORD
+  job: W.Job;
+  id, size, owner: INTEGER;
+  reading, active, available: BOOLEAN
+END;
+
+(* Worker-side code. Only the isolated process executes blocking file I/O. *)
+PROCEDURE ReadFile(path: STRING; VAR data: ARRAY OF BYTE): INTEGER;
+VAR file: F.Handle; reason, close, used, n, rc, sent: INTEGER;
+BEGIN
+  reason := F.OpenRead(file, path);
+  IF reason = NoReason THEN
+    REPEAT
+      rc := F.ReadSome(file, data, used, LEN(data)-used, n, reason);
+      INC(used, n)
+    UNTIL (rc # HostOk) OR (used > Limit) OR (n = 0);
+    close := F.Close(file);
+    IF used > Limit THEN reason := TooLarge
+    ELSIF rc = HostEnd THEN reason := close
+    ELSIF reason = NoReason THEN reason := ProtocolError END;
+    WHILE (reason = NoReason) & (sent < used) DO
+      rc := C.WriteSome(1, data, sent, used-sent, n);
+      IF (rc # HostOk) OR (n <= 0) THEN reason := ProtocolError ELSE INC(sent, n) END
+    END
+  END
+RETURN reason
+END ReadFile;
+
+PROCEDURE WriteFile(path: STRING; data: ARRAY OF BYTE; used: INTEGER): INTEGER;
+VAR file: F.Handle; reason, close, sent, n, rc: INTEGER;
+BEGIN
+  reason := F.OpenTruncate(file, path);
+  IF reason = NoReason THEN
+    sent := 3;
+    WHILE (reason = NoReason) & (sent < used) DO
+      rc := F.WriteSome(file, data, sent, used-sent, n, reason);
+      IF (reason = NoReason) & ((rc # HostOk) OR (n <= 0)) THEN reason := ProtocolError
+      ELSE INC(sent, n) END
+    END;
+    close := F.Close(file);
+    IF reason = NoReason THEN reason := close END
+  END
+RETURN reason
+END WriteFile;
+
+(* Invoke from the dedicated file helper's Main.main. Never dispatch
+   ordinary application command lines into this privileged entry point. *)
+PROCEDURE Serve*(): INTEGER;
+VAR path: STRING; data: ARRAY W.Limit+1 OF BYTE; used, n, rc, result: INTEGER;
+BEGIN
+  result := ProtocolError;
+  IF (P.ArgCount() = 2) & (P.Arg(1, path) = HostOk) THEN
+    REPEAT
+      rc := C.ReadSome(data, used, LEN(data)-used, n);
+      INC(used, n)
+    UNTIL (rc # HostOk) OR (used = LEN(data)) OR (n = 0);
+    IF (rc = HostEnd) & (used > 0) & (used <= W.Limit) THEN
+      IF (data[0] = ReadRequest) & (used = 1) THEN result := ReadFile(path, data)
+      ELSIF (data[0] = WriteRequest) & (used >= 3) & (used-3 = data[1]*256 + data[2]) THEN result := WriteFile(path, data, used) END
+    END
+  END
+RETURN result
+END Serve;
+
+PROCEDURE Begin(VAR op: Operation; VAR rt: A.Runtime; helper, path: STRING;
+                request: ARRAY OF BYTE; len: INTEGER; VAR future: INTEGER): INTEGER;
+VAR code, id, rc: INTEGER;
+BEGIN
+  IF op.active THEN code := A.Invalid
+  ELSE
+    code := A.Start(rt, id);
+    IF code = A.Ok THEN
+      op.owner := A.Identity(rt);
+      op.id := id; op.available := FALSE; op.reading := request[0] = ReadRequest;
+      op.size := len-3; future := id;
+      rc := W.Start(op.job, helper, path, request, len);
+      IF rc = W.Ok THEN op.active := TRUE
+      ELSE rc := A.Resolve(rt, id, A.Failed, LaunchFailed) END
+    END
+  END
+RETURN code
+END Begin;
+
+PROCEDURE Read*(VAR op: Operation; VAR rt: A.Runtime; helper, path: STRING;
+                VAR future: INTEGER): INTEGER;
+VAR request: ARRAY 1 OF BYTE;
+BEGIN request[0] := ReadRequest
+RETURN Begin(op, rt, helper, path, request, 1, future)
+END Read;
+
+PROCEDURE Write*(VAR op: Operation; VAR rt: A.Runtime; helper, path: STRING;
+                 src: ARRAY OF BYTE; used: INTEGER; VAR future: INTEGER): INTEGER;
+VAR request: ARRAY W.Limit OF BYTE; i, code: INTEGER;
+BEGIN
+  IF (used < 0) OR (used > LEN(src)) THEN code := A.Invalid
+  ELSIF used > Limit THEN code := A.Full
+  ELSE
+    request[0] := WriteRequest; request[1] := used DIV 256; request[2] := used MOD 256;
+    FOR i := 0 TO used-1 DO request[i+3] := src[i] END;
+    code := Begin(op, rt, helper, path, request, used+3, future)
+  END
+RETURN code
+END Write;
+
+PROCEDURE Active*(VAR op: Operation): BOOLEAN;
+RETURN op.active
+END Active;
+
+PROCEDURE Cancel*(VAR op: Operation): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF op.active & (W.Cancel(op.job) = W.Ok) THEN status := A.Ok
+  ELSE status := A.Invalid END
+RETURN status
+END Cancel;
+
+PROCEDURE Poll*(VAR op: Operation; VAR rt: A.Runtime; timeoutMillis: INTEGER): INTEGER;
+VAR rc, code, state, outcome, value: INTEGER;
+BEGIN
+  code := A.Invalid;
+  IF op.active & (op.owner = A.Identity(rt))
+      & (timeoutMillis >= 0) & (timeoutMillis <= 2147483647) THEN
+    state := A.Status(rt, op.id);
+    IF state # A.Pending THEN rc := W.Cancel(op.job) END;
+    rc := W.Poll(op.job, timeoutMillis);
+    IF rc = W.Pending THEN code := A.Pending
+    ELSE
+      op.active := FALSE;
+      IF state # A.Pending THEN code := A.Ok
+      ELSE
+        outcome := A.Failed;
+        IF rc = W.Cancelled THEN outcome := A.Cancelled
+        ELSIF rc # W.Ok THEN
+          value := W.ExitCode(op.job);
+          IF (value <= 0) OR (value > 255) THEN value := Interrupted END
+        ELSIF op.reading & (W.Count(op.job) <= Limit) THEN
+          value := W.Count(op.job); op.available := TRUE; outcome := A.Succeeded
+        ELSIF ~op.reading & (W.Count(op.job) = 0) THEN
+          value := op.size; outcome := A.Succeeded
+        ELSE value := ProtocolError END;
+        code := A.Resolve(rt, op.id, outcome, value)
+      END
+    END
+  END
+RETURN code
+END Poll;
+
+PROCEDURE Copy*(VAR op: Operation; id: INTEGER; VAR dst: ARRAY OF BYTE;
+                VAR written: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF ~op.available OR (id # op.id) THEN code := A.Invalid
+  ELSIF W.Result(op.job, dst, written) = W.Ok THEN code := A.Ok
+  ELSE code := A.Full END
+RETURN code
+END Copy;
+END AsyncIO.Files.

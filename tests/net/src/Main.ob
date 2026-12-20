@@ -1,0 +1,151 @@
+MODULE Main;
+IMPORT IO, S := Net.Status, A := Async, T := AsyncIO.Net, N := Host.Net;
+VAR rt, foreign: A.Runtime; poll: T.Poller; listener: N.Handle;
+    buf: ARRAY 70000 OF BYTE;
+
+PROCEDURE Number(n: INTEGER): STRING;
+VAR digits: STRING;
+BEGIN
+  IF n >= 10 THEN digits := Number(n DIV 10) END;
+  digits := digits + STR(CHR(48 + n MOD 10))
+RETURN digits
+END Number;
+
+PROCEDURE Take(id, outcome, value: INTEGER);
+VAR r: A.Result;
+BEGIN
+  ASSERT(A.Take(rt,id,r) = A.Ok);
+  ASSERT((r.id = id) & (r.outcome = outcome) & (r.value = value));
+  ASSERT(A.Take(rt,id,r) = A.Invalid)
+END Take;
+
+PROCEDURE Ready(id: INTEGER; VAR e: T.Event);
+BEGIN
+  ASSERT(T.Wait(poll,2000,e) = T.Ok);
+  ASSERT((T.Future(e) = id) & (T.Flags(e) # 0))
+END Ready;
+
+PROCEDURE Pair(VAR client, server: N.Handle; endpoint: STRING);
+VAR e: T.Event; id, rc: INTEGER;
+BEGIN
+  ASSERT(T.SetNoDelay(client,TRUE) = T.Closed);
+  ASSERT(T.SetNoDelay(listener,TRUE) = T.Busy);
+  rc := S.FromHost(N.Connect(client,endpoint));
+  IF rc = T.Again THEN
+    ASSERT(T.SetNoDelay(client,TRUE) = T.Busy);
+    ASSERT(T.Arm(poll,rt,client,T.Connecting,id) = T.Ok);
+    Ready(id,e);
+    ASSERT(T.Finish(poll,rt,e) = T.Ok); Take(id,A.Succeeded,0)
+  ELSE ASSERT(rc = T.Ok)
+  END;
+  ASSERT(T.Arm(poll,rt,listener,T.Accepting,id) = T.Ok);
+  ASSERT(T.Cancel(poll,foreign,id) = T.Stale);
+  Ready(id,e); ASSERT(T.Accept(poll,rt,e,server) = T.Ok); Take(id,A.Succeeded,0);
+  ASSERT(T.SetNoDelay(client,TRUE) = T.Ok);
+  ASSERT(T.SetNoDelay(client,FALSE) = T.Ok);
+  ASSERT(T.SetNoDelay(server,TRUE) = T.Ok)
+END Pair;
+
+PROCEDURE Send(VAR client: N.Handle; size: INTEGER);
+VAR e: T.Event; id, n: INTEGER;
+BEGIN
+  ASSERT(T.Arm(poll,rt,client,T.Write,id) = T.Ok);
+  Ready(id,e);
+  ASSERT(T.WriteSome(poll,rt,e,buf,0,size,n) = T.Ok);
+  ASSERT((n > 0) & (n <= size));
+  IF size = 70000 THEN ASSERT((n > 1) & (n < size)) END;
+  Take(id,A.Succeeded,n)
+END Send;
+
+PROCEDURE Run(endpoint: STRING);
+VAR a, b, c, first, second, third: N.Handle;
+    e, old: T.Event; step: A.Step; paused, other, task, n, id, rc: INTEGER;
+BEGIN
+  Pair(a,first,endpoint); Pair(b,second,endpoint);
+  buf[0] := 65; Send(a,1);
+  ASSERT(T.Arm(poll,rt,first,T.Read,id) = T.Ok); Ready(id,e);
+  ASSERT(T.ReadSome(poll,rt,e,buf,1,10,n) = T.Ok);
+  ASSERT((n = 1) & (buf[1] = 65)); Take(id,A.Succeeded,1);
+  ASSERT(T.Arm(poll,rt,first,T.Read,paused) = T.Ok);
+  ASSERT(T.SetNoDelay(first,FALSE) = T.Ok);
+  ASSERT((T.Pending(poll) = 1) & (A.Status(rt,paused) = A.Pending));
+  ASSERT(T.Wait(poll,0,e) = T.Again);
+  ASSERT(T.Close(poll) = T.Busy);
+  (* B passes a suspended read and completes while A is idle mid-frame. *)
+  buf[0] := 66; Send(b,1);
+  ASSERT(A.Spawn(rt,20,task) = A.Ok);
+  ASSERT(A.Next(rt,0,step) = A.Ok);
+  ASSERT(T.Arm(poll,rt,second,T.Read,other) = T.Ok);
+  ASSERT(A.Await(rt,task,other,21) = A.Ok); Ready(other,e);
+  ASSERT(T.ReadSome(poll,rt,e,buf,-1,1,n) = T.Invalid);
+  ASSERT(T.ReadSome(poll,rt,e,buf,2,10,n) = T.Ok);
+  ASSERT((n = 1) & (buf[2] = 66));
+  ASSERT(A.Next(rt,1,step) = A.Ok);
+  ASSERT((step.id = task) & (step.context = 21) & (step.value = 1) & (step.future = other));
+  ASSERT(A.Complete(rt,task,A.Succeeded,66) = A.Ok);
+  Take(task,A.Succeeded,66);
+  ASSERT(A.Status(rt,paused) = A.Pending);
+  ASSERT(T.Cancel(poll,rt,paused) = T.Ok);
+  Take(paused,A.Cancelled,0);
+  (* Cancel after readiness. Replay the stale event against the new watch. *)
+  Send(b,1);
+  ASSERT(T.Arm(poll,rt,second,T.Read,id) = T.Ok); Ready(id,old);
+  ASSERT(T.Cancel(poll,rt,id) = T.Ok); Take(id,A.Cancelled,0);
+  ASSERT(T.Arm(poll,rt,second,T.Read,other) = T.Ok);
+  ASSERT(T.Cancel(poll,rt,id) = T.Stale);
+  ASSERT(T.ReadSome(poll,rt,old,buf,2,1,n) = T.Stale);
+  Ready(other,e); ASSERT(T.ReadSome(poll,rt,e,buf,2,1,n) = T.Ok);
+  ASSERT(n = 1); Take(other,A.Succeeded,1);
+  ASSERT(S.FromHost(N.ShutdownWrite(b)) = IO.Ok);
+  ASSERT(T.Arm(poll,rt,second,T.Read,id) = T.Ok); Ready(id,e);
+  ASSERT(T.ReadSome(poll,rt,e,buf,0,1,n) = T.End); Take(id,A.Succeeded,0);
+  ASSERT(S.FromHost(N.Close(b)) = IO.Ok); ASSERT(S.FromHost(N.Close(second)) = IO.Ok);
+  (* Close A with unread payload to force a reset at the peer. *)
+  Send(a,70000);
+  ASSERT(T.Arm(poll,rt,first,T.Read,id) = T.Ok); Ready(id,e);
+  ASSERT(T.ReadSome(poll,rt,e,buf,0,1,n) = T.Ok); Take(id,A.Succeeded,1);
+  ASSERT(S.FromHost(N.Close(first)) = IO.Ok);
+  ASSERT(T.Arm(poll,rt,a,T.Read,id) = T.Ok); Ready(id,e);
+  rc := T.ReadSome(poll,rt,e,buf,0,1,n);
+  ASSERT((rc = T.Failed) & (n = 0)); Take(id,A.Failed,rc);
+  ASSERT(S.FromHost(N.Close(a)) = IO.Ok);
+  Pair(c,third,endpoint); buf[0] := 67; Send(c,1);
+  ASSERT(T.Arm(poll,rt,third,T.Read,id) = T.Ok); Ready(id,e);
+  ASSERT(T.ReadSome(poll,rt,e,buf,1,1,n) = T.Ok);
+  ASSERT(buf[1] = 67); Take(id,A.Succeeded,1);
+  ASSERT(S.FromHost(N.Close(c)) = IO.Ok); ASSERT(T.SetNoDelay(c,TRUE) = T.Closed); ASSERT(S.FromHost(N.Close(third)) = IO.Ok)
+END Run;
+
+PROCEDURE Ownership;
+VAR id: INTEGER;
+BEGIN
+  ASSERT(T.Arm(poll,rt,listener,T.Accepting,id) = T.Ok);
+  ASSERT(T.Cancel(poll,foreign,id) = T.Stale);
+  ASSERT((T.Pending(poll) = 1) & (A.Status(rt,id) = A.Pending));
+  ASSERT(T.Cancel(poll,rt,id) = T.Ok); Take(id,A.Cancelled,0);
+  ASSERT(T.Arm(poll,rt,listener,T.Accepting,id) = T.Ok);
+  ASSERT(A.Cancel(rt,id) = A.Ok); Take(id,A.Cancelled,0);
+  ASSERT(T.Cancel(poll,foreign,id) = T.Stale);
+  ASSERT(T.Pending(poll) = 1);
+  ASSERT(T.Cancel(poll,rt,id) = T.Stale);
+  ASSERT(T.Pending(poll) = 0)
+END Ownership;
+
+PROCEDURE main(): INTEGER;
+VAR port: INTEGER;
+BEGIN
+  ASSERT((T.Busy = IO.Busy) & (T.Busy # T.Stale) & (T.Busy # IO.NoProgress));
+  ASSERT((T.Full # IO.ProviderError) & (T.Again = IO.WouldBlock));
+  ASSERT((T.End = IO.End) & (T.Invalid = IO.InvalidRange));
+  ASSERT(A.Open(rt,8) = A.Ok); ASSERT(T.Open(poll) = T.Ok);
+  ASSERT(S.FromHost(N.Listen(listener,"127.0.0.1:0",8)) = IO.Ok);
+  ASSERT(S.FromHost(N.Port(listener,port)) = IO.Ok);
+  ASSERT(A.Open(foreign, 2) = A.Ok);
+  Ownership;
+  Run("127.0.0.1:" + Number(port));
+  ASSERT(S.FromHost(N.Close(listener)) = IO.Ok);
+  ASSERT((T.Pending(poll) = 0) & (A.Active(rt) = 0));
+  ASSERT(A.Shutdown(foreign) = A.Ok);
+  ASSERT(T.Close(poll) = T.Ok); ASSERT(A.Shutdown(rt) = A.Ok)
+RETURN 0 END main;
+END Main.
