@@ -1,0 +1,55 @@
+(* The program opens files until the system gives no more. A client that comes then is not greeted, but the server does not run in circles, and as
+   soon as there are files to spare, clients get in. (Linux keeps the first client in line. macOS drops it.) *)
+MODULE Main;
+IMPORT Async, AsyncIO, IO, IP := Net.IP, TCP := Net.TCP, Console := IO.Console;
+
+CONST Most = 10000; Welcome = 1; Stop = 2;
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; listener: TCP.Listener; spare: ARRAY Most OF TCP.Listener; greeted, rounds: INTEGER;
+
+PROCEDURE Greet(step: Async.Step);
+VAR stream: TCP.Stream; status: INTEGER;
+BEGIN
+  INC(rounds); status := TCP.Accept(listener, stream);
+  IF status = IO.Ok THEN INC(greeted); ASSERT(TCP.Close(stream) = IO.Ok) END;
+  IF (status = IO.Ok) OR (status = IO.WouldBlock) THEN
+    ASSERT(AsyncIO.AwaitClient(poller, tasks, step, listener, AsyncIO.Never, Welcome) = Async.Ok)
+  ELSE ASSERT(status = IO.Failed); ASSERT(AsyncIO.Sleep(poller, tasks, step, 100, Welcome) = Async.Ok)
+  END
+END Greet;
+
+(* Work for so many milliseconds. *)
+PROCEDURE Serve(milliseconds: INTEGER);
+VAR step: Async.Step; task: INTEGER; result: Async.Result;
+BEGIN
+  ASSERT(Async.Spawn(tasks, Stop, task) = Async.Ok); step.context := 0;
+  WHILE step.context # Stop DO
+    ASSERT(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok);
+    IF step.context = Welcome THEN Greet(step)
+    ELSIF milliseconds > 0 THEN ASSERT(AsyncIO.Sleep(poller, tasks, step, milliseconds, Stop) = Async.Ok); milliseconds := 0; step.context := 0
+    ELSE ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(tasks, task, result) = Async.Ok)
+    END
+  END
+END Serve;
+
+PROCEDURE main(): INTEGER;
+VAR here, any: IP.Endpoint; address: IP.Address; client, late, last: TCP.Stream; port, status, count, i, task: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); ASSERT(TCP.Listen(listener, here, 64) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok);
+  IP.EndpointAddress(here, address); ASSERT(IP.MakeEndpoint(address, port, here));
+  ASSERT(Async.Open(tasks, 10) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok); ASSERT(Async.Spawn(tasks, Welcome, task) = Async.Ok);
+  status := TCP.Connect(client, here); ASSERT((status = IO.Ok) OR (status = IO.WouldBlock)); Serve(100); ASSERT(greeted = 1);
+  status := TCP.Connect(late, here); ASSERT((status = IO.Ok) OR (status = IO.WouldBlock));
+  (* Every listener takes one file. *)
+  ASSERT(IP.MakeEndpoint(address, 0, any)); count := 0; WHILE (count < Most) & (TCP.Listen(spare[count], any, 1) = IO.Ok) DO INC(count) END;
+  IF count = Most THEN ASSERT(Console.PrintLine("not tested: this system gives a program more than 10000 open files") = IO.Ok)
+  ELSE
+    rounds := 0; Serve(1000); ASSERT(greeted = 1);
+    ASSERT((rounds > 1) & (rounds < 15));   (* it does not run in circles *)
+    FOR i := 0 TO 2 DO ASSERT(TCP.CloseListener(spare[i]) = IO.Ok) END;
+    status := TCP.Connect(last, here); ASSERT((status = IO.Ok) OR (status = IO.WouldBlock));
+    Serve(1000); ASSERT(greeted >= 2)   (* clients get in again *)
+  END
+RETURN 0
+END main;
+END Main.

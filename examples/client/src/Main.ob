@@ -1,0 +1,52 @@
+(* Sends five bytes to the echo server and waits until they are back. All of it together, with the connect, may take two seconds.
+   The server is at 127.0.0.1:7007, or at the address that you give as argument. *)
+MODULE Main;
+IMPORT Async, AsyncIO, IO, IP := Net.IP, TCP := Net.TCP, Process, Text, Console := IO.Console;
+
+CONST Begin = 1; Connecting = 2; Sending = 3; Receiving = 4; Count = 5;
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; stream: TCP.Stream; server: IP.Endpoint; deadline: INTEGER;
+    data, back: ARRAY Count OF BYTE; sent, got: INTEGER;
+
+(* Go on from where the task is, as far as that is possible without waiting. *)
+PROCEDURE Talk(step: Async.Step);
+VAR status, state, n: INTEGER;
+BEGIN
+  state := step.context; status := step.value;
+  IF step.outcome # Async.Failed THEN
+    IF state = Begin THEN status := TCP.Connect(stream, server); state := Connecting
+    ELSIF state = Connecting THEN status := TCP.Finish(stream)
+    ELSE status := IO.Ok
+    END;
+    IF (status = IO.Ok) & (state = Connecting) THEN state := Sending END;
+    WHILE (status = IO.Ok) & (state = Sending) DO
+      status := TCP.WriteSome(stream, data, sent, Count - sent, n); sent := sent + n;
+      IF sent = Count THEN state := Receiving END
+    END;
+    WHILE (status = IO.Ok) & (got < Count) DO status := TCP.ReadSome(stream, back, got, Count - got, n); got := got + n END
+  END;
+  IF (step.outcome = Async.Failed) OR (status # IO.WouldBlock) THEN
+    IF status = IO.Ok THEN n := Async.Succeeded ELSE n := Async.Failed END;
+    ASSERT(Async.Complete(tasks, step, n, status) = Async.Ok)
+  ELSIF state = Receiving THEN ASSERT(AsyncIO.AwaitRead(poller, tasks, step, stream, deadline, state) = Async.Ok)
+  ELSE ASSERT(AsyncIO.AwaitWrite(poller, tasks, step, stream, deadline, state) = Async.Ok)
+  END
+END Talk;
+
+PROCEDURE main(): INTEGER;
+VAR step: Async.Step; result: Async.Result; task, i, status: INTEGER; address, text: STRING;
+BEGIN
+  IF Process.Argument(0, address) # Process.Ok THEN address := "127.0.0.1:7007" END;
+  ASSERT(IP.ParseEndpoint(address, server)); FOR i := 0 TO Count - 1 DO data[i] := 65 + i END;
+  ASSERT(Async.Open(tasks, 1) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok); ASSERT(Async.Spawn(tasks, Begin, task) = Async.Ok);
+  deadline := AsyncIO.Later(2000);
+  WHILE AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok DO Talk(step) END;
+  ASSERT(Async.Take(tasks, task, result) = Async.Ok); status := TCP.Close(stream);
+  IF result.outcome = Async.Succeeded THEN text := Text.FromInt(got) + " bytes are back"
+  ELSIF result.value = AsyncIO.TimedOut THEN text := "no answer within two seconds"
+  ELSE text := "the connection failed"
+  END;
+  ASSERT(Console.PrintLine(text) = IO.Ok)
+RETURN ORD(result.outcome # Async.Succeeded)
+END main;
+END Main.

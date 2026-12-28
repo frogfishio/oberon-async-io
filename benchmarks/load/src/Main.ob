@@ -1,0 +1,92 @@
+(* The load of the load test. Each connection sends 64 bytes, waits until they are back, and goes on: at once, or each `gap` milliseconds.
+   Arguments: port, connections, seconds, gap. Prints how many came back in that time, and how long they took. *)
+MODULE Main;
+IMPORT Async, AsyncIO, IO, IP := Net.IP, TCP := Net.TCP, Process, Text, Console := IO.Console;
+
+CONST Most = 20000; Size = 64; AtOnce = 64; Warm = 2000; Unit = 10000; Units = 1000000;   (* times are counted in 10 microseconds *)
+  Second = 1000000000; Millisecond = 1000000; Driver = Most;
+
+TYPE Client = RECORD stream: TCP.Stream; open, met, idle: BOOLEAN; sent, received, start: INTEGER END;
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; here: IP.Endpoint; clients: ARRAY Most OF Client;
+    times: ARRAY Units OF INTEGER; data: ARRAY Size OF BYTE;
+    count, opened, begin, end, gap, answers: INTEGER;
+
+PROCEDURE Number(i: INTEGER): INTEGER;
+VAR s: STRING; n, errorAt: INTEGER;
+BEGIN ASSERT(Process.Argument(i, s) = Process.Ok); ASSERT(Text.ParseInt(s, n, errorAt) = 0)
+RETURN n
+END Number;
+
+PROCEDURE Wait(step: Async.Step; i: INTEGER; reading: BOOLEAN);
+BEGIN
+  IF reading THEN ASSERT(AsyncIO.AwaitRead(poller, tasks, step, clients[i].stream, AsyncIO.Later(60000), i) = Async.Ok)
+  ELSE ASSERT(AsyncIO.AwaitWrite(poller, tasks, step, clients[i].stream, AsyncIO.Later(60000), i) = Async.Ok)
+  END
+END Wait;
+
+PROCEDURE Go(step: Async.Step; i: INTEGER);
+VAR status, n, now, unit, next: INTEGER; buffer: ARRAY Size OF BYTE;
+BEGIN
+  ASSERT(step.outcome # Async.Failed);
+  IF ~clients[i].open THEN
+    IF clients[i].start = 0 THEN clients[i].start := 1; status := TCP.Connect(clients[i].stream, here) ELSE status := TCP.Finish(clients[i].stream) END;
+    IF status = IO.WouldBlock THEN Wait(step, i, FALSE)
+    ELSE
+      ASSERT(status = IO.Ok); ASSERT(TCP.SetNoDelay(clients[i].stream, TRUE) = IO.Ok);
+      clients[i].open := TRUE; clients[i].idle := TRUE; ASSERT(Async.Yield(tasks, step, i) = Async.Ok)
+    END
+  ELSE
+    IF clients[i].idle THEN clients[i].idle := FALSE; clients[i].sent := 0; clients[i].received := 0; clients[i].start := AsyncIO.Now() END;
+    IF clients[i].sent < Size THEN
+      status := TCP.WriteSome(clients[i].stream, data, clients[i].sent, Size - clients[i].sent, n); clients[i].sent := clients[i].sent + n
+    ELSE
+      status := TCP.ReadSome(clients[i].stream, buffer, 0, Size - clients[i].received, n); clients[i].received := clients[i].received + n
+    END;
+    ASSERT((status = IO.Ok) OR (status = IO.WouldBlock));
+    IF clients[i].received = Size THEN
+      now := AsyncIO.Now();
+      IF (now >= begin + Warm * Millisecond) & (now < end) THEN
+        unit := (now - clients[i].start) DIV Unit; IF unit >= Units THEN unit := Units - 1 END; INC(times[unit]); INC(answers)
+      END;
+      clients[i].idle := TRUE; next := clients[i].start + gap * Millisecond;
+      (* The first answer only says that the server has taken the connection. Then all begin together, spread over one gap. *)
+      IF ~clients[i].met THEN clients[i].met := TRUE; INC(opened); next := begin + i * gap * Millisecond DIV count END;
+      IF next <= now THEN ASSERT(Async.Yield(tasks, step, i) = Async.Ok) ELSE ASSERT(Async.Sleep(tasks, step, next, i) = Async.Ok) END
+    ELSE Wait(step, i, clients[i].sent = Size)
+    END
+  END
+END Go;
+
+(* The time below which so many of a thousand answers lie, in microseconds. *)
+PROCEDURE Below(thousandths: INTEGER): STRING;
+VAR unit, seen, wanted: INTEGER;
+BEGIN
+  wanted := (answers * thousandths + 999) DIV 1000; unit := 0; seen := times[0];
+  WHILE (seen < wanted) & (unit < Units - 1) DO INC(unit); seen := seen + times[unit] END
+RETURN Text.FromInt((unit + 1) * (Unit DIV 1000))
+END Below;
+
+PROCEDURE main(): INTEGER;
+VAR step: Async.Step; task, i, seconds, now: INTEGER; port: STRING;
+BEGIN
+  ASSERT(Process.Argument(0, port) = Process.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, here));
+  count := Number(1); seconds := Number(2); gap := Number(3); ASSERT((count > 0) & (count <= Most));
+  ASSERT(Async.Open(tasks, count) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  begin := AsyncIO.Later(8000); end := begin + (Warm DIV 1000 + seconds) * Second;
+  (* Not all connect at once: the line of the listener is short, on macOS 128. *)
+  i := 0; now := begin;
+  REPEAT
+    WHILE (i < count) & (i - opened < AtOnce) DO ASSERT(Async.Spawn(tasks, i, task) = Async.Ok); INC(i) END;
+    ASSERT(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok); Go(step, step.context);
+  UNTIL opened = count;
+  now := AsyncIO.Now(); ASSERT(now < begin);
+  WHILE AsyncIO.Now() < end DO
+    IF AsyncIO.Next(poller, tasks, 100, step) = Async.Ok THEN Go(step, step.context) END
+  END;
+  ASSERT(answers > 0);
+  ASSERT(Console.PrintLine(Text.FromInt(count) + " connections: " + Text.FromInt(answers DIV seconds) + " answers a second; half within "
+    + Below(500) + ", 99 of 100 within " + Below(990) + ", all within " + Below(1000) + " microseconds") = IO.Ok)
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,38 @@
+(* Two tasks in one thread: one waits for an answer, the other sleeps for a second and then gives it.
+   A context says where a task goes on when its turn comes. *)
+MODULE Main;
+IMPORT Async, AsyncIO, Console := IO.Console;
+
+CONST Ask = 1; Answered = 2; Think = 3; Answer = 4;
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; question: INTEGER;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Say;
+
+(* Do one step, and say how the task goes on. *)
+PROCEDURE Do(step: Async.Step);
+BEGIN
+  CASE step.context OF
+    Ask: Say("what is the answer?"); ASSERT(Async.Await(tasks, step, question, Answered) = Async.Ok)
+  | Answered: Say("it is " + STR(CHR(48 + step.value))); ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+  | Think: Say("let me think"); ASSERT(AsyncIO.Sleep(poller, tasks, step, 1000, Answer) = Async.Ok)
+  | Answer:
+    ASSERT(Async.Resolve(tasks, question, Async.Succeeded, 7) = Async.Ok);
+    ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+  END
+END Do;
+
+PROCEDURE main(): INTEGER;
+VAR step: Async.Step; asker, thinker: INTEGER;
+BEGIN
+  ASSERT(Async.Open(tasks, 8) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  ASSERT(Async.Start(tasks, question) = Async.Ok);
+  ASSERT(Async.Spawn(tasks, Ask, asker) = Async.Ok);
+  ASSERT(Async.Spawn(tasks, Think, thinker) = Async.Ok);
+  WHILE AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok DO Do(step) END;
+  ASSERT(Async.Status(tasks, asker) = Async.Succeeded)
+RETURN 0
+END main;
+END Main.

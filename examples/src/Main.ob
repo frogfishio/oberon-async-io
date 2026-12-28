@@ -1,0 +1,67 @@
+(* Sends back whatever its clients send, up to 100 of them at a time. Try it: nc 127.0.0.1 7007
+   It takes another address as argument. *)
+MODULE Main;
+IMPORT Async, AsyncIO, IO, IP := Net.IP, TCP := Net.TCP, Process, Console := IO.Console;
+
+CONST MaxClients = 100; Size = 4096; Patience = 30000;   (* milliseconds *)
+  Welcome = MaxClients;   (* The context of the task that takes new clients. That of any other task is the number of its client. *)
+
+TYPE Client = RECORD busy: BOOLEAN; stream: TCP.Stream; data: ARRAY Size OF BYTE; first, count: INTEGER END;
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; listener: TCP.Listener; clients: ARRAY MaxClients OF Client;
+
+(* Take a new client, and give it a task. *)
+PROCEDURE Greet(step: Async.Step);
+VAR i, task, status: INTEGER;
+BEGIN
+  i := 0; status := IO.Failed;
+  WHILE (i < MaxClients) & clients[i].busy DO INC(i) END;
+  IF i < MaxClients THEN status := TCP.Accept(listener, clients[i].stream) END;
+  IF status = IO.Ok THEN
+    clients[i].busy := TRUE; clients[i].count := 0; ASSERT(Async.Spawn(tasks, i, task) = Async.Ok)
+  END;
+  IF (status = IO.Ok) OR (status = IO.WouldBlock) THEN
+    ASSERT(AsyncIO.AwaitClient(poller, tasks, step, listener, AsyncIO.Never, Welcome) = Async.Ok)
+  ELSE   (* No place, or the system has no more files to give. Clients wait in line meanwhile. *)
+    ASSERT(AsyncIO.Sleep(poller, tasks, step, 100, Welcome) = Async.Ok)
+  END
+END Greet;
+
+(* The client has gone, or said nothing for too long. *)
+PROCEDURE Leave(step: Async.Step; VAR client: Client);
+VAR result: Async.Result;
+BEGIN
+  ASSERT(TCP.Close(client.stream) = IO.Ok); client.busy := FALSE;
+  ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(tasks, step.id, result) = Async.Ok)
+END Leave;
+
+(* Send what is left, or receive something new. *)
+PROCEDURE Serve(step: Async.Step; VAR client: Client);
+VAR status, n: INTEGER;
+BEGIN
+  IF step.outcome = Async.Failed THEN status := IO.Failed   (* step.value is AsyncIO.TimedOut *)
+  ELSIF client.count > 0 THEN
+    status := TCP.WriteSome(client.stream, client.data, client.first, client.count, n);
+    client.first := client.first + n; client.count := client.count - n
+  ELSE status := TCP.ReadSome(client.stream, client.data, 0, Size, n); client.first := 0; client.count := n
+  END;
+  IF (status # IO.Ok) & (status # IO.WouldBlock) THEN Leave(step, client)
+  ELSIF client.count > 0 THEN
+    ASSERT(AsyncIO.AwaitWrite(poller, tasks, step, client.stream, AsyncIO.Later(Patience), step.context) = Async.Ok)
+  ELSE ASSERT(AsyncIO.AwaitRead(poller, tasks, step, client.stream, AsyncIO.Later(Patience), step.context) = Async.Ok)
+  END
+END Serve;
+
+PROCEDURE main(): INTEGER;
+VAR address: STRING; here: IP.Endpoint; step: Async.Step; task: INTEGER;
+BEGIN
+  IF Process.Argument(0, address) # Process.Ok THEN address := "127.0.0.1:7007" END;
+  ASSERT(IP.ParseEndpoint(address, here)); ASSERT(TCP.Listen(listener, here, 64) = IO.Ok);
+  ASSERT(Async.Open(tasks, MaxClients + 1) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  ASSERT(Async.Spawn(tasks, Welcome, task) = Async.Ok); ASSERT(Console.PrintLine("ready") = IO.Ok);
+  WHILE AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok DO
+    IF step.context = Welcome THEN Greet(step) ELSE Serve(step, clients[step.context]) END
+  END
+RETURN 1
+END main;
+END Main.

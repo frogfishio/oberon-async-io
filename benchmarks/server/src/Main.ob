@@ -1,0 +1,67 @@
+(* The server of the load test: sends back what comes. Arguments: port, and "shared" if several of these serve one port. *)
+MODULE Main;
+IMPORT Async, AsyncIO, IO, IP := Net.IP, TCP := Net.TCP, Process, Text, Console := IO.Console;
+
+CONST MaxClients = 40000; Size = 1024; Patience = 60000; Welcome = MaxClients;
+
+TYPE Client = RECORD stream: TCP.Stream; data: ARRAY Size OF BYTE; first, count, next: INTEGER END;
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; listener: TCP.Listener; clients: ARRAY MaxClients OF Client;
+    fresh, free: INTEGER;   (* the places from `fresh` on were never used; `free` is the first that is free again, plus 1, or 0 *)
+
+PROCEDURE Greet(step: Async.Step);
+VAR i, task, status: INTEGER;
+BEGIN
+  IF free > 0 THEN i := free - 1 ELSE i := fresh END;
+  status := TCP.Accept(listener, clients[i].stream);
+  IF status = IO.Ok THEN
+    IF i = fresh THEN INC(fresh) ELSE free := clients[i].next END;
+    clients[i].count := 0; ASSERT(TCP.SetNoDelay(clients[i].stream, TRUE) = IO.Ok); ASSERT(Async.Spawn(tasks, i, task) = Async.Ok)
+  END;
+  IF (status = IO.Ok) OR (status = IO.WouldBlock) THEN
+    ASSERT(AsyncIO.AwaitClient(poller, tasks, step, listener, AsyncIO.Never, Welcome) = Async.Ok)
+  ELSE ASSERT(AsyncIO.Sleep(poller, tasks, step, 100, Welcome) = Async.Ok)
+  END
+END Greet;
+
+PROCEDURE Leave(step: Async.Step; i: INTEGER);
+VAR result: Async.Result;
+BEGIN
+  ASSERT(TCP.Close(clients[i].stream) = IO.Ok); clients[i].next := free; free := i + 1;
+  ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(tasks, step.id, result) = Async.Ok)
+END Leave;
+
+PROCEDURE Serve(step: Async.Step; VAR client: Client);
+VAR status, n: INTEGER;
+BEGIN
+  IF step.outcome = Async.Failed THEN status := IO.Failed
+  ELSE
+    status := IO.Ok;
+    IF client.count = 0 THEN
+      status := TCP.ReadSome(client.stream, client.data, 0, Size, n); client.first := 0; client.count := n
+    END;
+    IF (status = IO.Ok) & (client.count > 0) THEN
+      status := TCP.WriteSome(client.stream, client.data, client.first, client.count, n);
+      client.first := client.first + n; client.count := client.count - n
+    END
+  END;
+  IF (status # IO.Ok) & (status # IO.WouldBlock) THEN Leave(step, step.context)
+  ELSIF client.count > 0 THEN
+    ASSERT(AsyncIO.AwaitWrite(poller, tasks, step, client.stream, AsyncIO.Later(Patience), step.context) = Async.Ok)
+  ELSE ASSERT(AsyncIO.AwaitRead(poller, tasks, step, client.stream, AsyncIO.Later(Patience), step.context) = Async.Ok)
+  END
+END Serve;
+
+PROCEDURE main(): INTEGER;
+VAR here: IP.Endpoint; step: Async.Step; task: INTEGER; port: STRING;
+BEGIN
+  ASSERT(Process.Argument(0, port) = Process.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:" + port, here));
+  IF Process.ArgumentCount() > 1 THEN ASSERT(TCP.ListenShared(listener, here, 4096) = IO.Ok) ELSE ASSERT(TCP.Listen(listener, here, 4096) = IO.Ok) END;
+  ASSERT(Async.Open(tasks, MaxClients + 1) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  ASSERT(Async.Spawn(tasks, Welcome, task) = Async.Ok); ASSERT(Console.PrintLine("ready") = IO.Ok);
+  WHILE AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok DO
+    IF step.context = Welcome THEN Greet(step) ELSE Serve(step, clients[step.context]) END
+  END
+RETURN 1
+END main;
+END Main.

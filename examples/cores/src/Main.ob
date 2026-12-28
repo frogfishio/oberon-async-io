@@ -1,0 +1,36 @@
+(* A server that uses several cores: one process for each, all of them take clients at one address, and the system shares the clients out.
+   This process only watches the others and starts one again when it has ended. Try it: nc 127.0.0.1 7008, several times. Linux only:
+   macOS gives all clients to one process. It takes another address as argument. *)
+MODULE Main;
+IMPORT Server, IO, Process, Children := Process.Children, Text, Console := IO.Console;
+
+CONST Processes = 4;   (* as many as the computer has cores, or fewer *)
+
+VAR children: ARRAY Processes OF Children.Child; address: STRING;
+
+(* The same program again, with its number and the address as arguments. *)
+PROCEDURE Start(i: INTEGER);
+VAR program: STRING; arguments: ARRAY 2 OF STRING;
+BEGIN
+  ASSERT(Process.ProgramName(program) = Process.Ok); arguments[0] := Text.FromInt(i); arguments[1] := address;
+  ASSERT(Children.Start(children[i], program, arguments, 2) = Children.Ok)
+END Start;
+
+PROCEDURE main(): INTEGER;
+VAR number: STRING; i: INTEGER; outcome: Children.Outcome;
+BEGIN
+  IF Process.Argument(1, address) = Process.Ok THEN ASSERT(Process.Argument(0, number) = Process.Ok); Server.Run(number, address)
+  ELSE
+    IF Process.Argument(0, address) # Process.Ok THEN address := "127.0.0.1:7008" END;
+    FOR i := 0 TO Processes - 1 DO Start(i) END;
+    WHILE TRUE DO
+      FOR i := 0 TO Processes - 1 DO
+        IF Children.Wait(children[i], 250, outcome) = Children.Ok THEN
+          ASSERT(Console.PrintLine("process " + Text.FromInt(i) + " has ended, so it starts again") = IO.Ok); Start(i)
+        END
+      END
+    END
+  END
+RETURN 1
+END main;
+END Main.

@@ -1,0 +1,457 @@
+(*! Do you want one thread to look after many TCP connections? Use this with Async. For one connection at a time, or for a program that may wait,
+    Net.TCP in the standard library is enough. To use all cores, take @oberon/workers. *)
+(** Lets the tasks of Async wait for sockets. Read and write with Net.TCP, as always. When it says IO.WouldBlock, there is nothing to do now: call
+    AwaitRead, AwaitWrite or AwaitClient, and the task goes on when the socket is ready. Meanwhile the others work.
+
+    Open a poller and a runtime, Spawn tasks, and call Next again and again. It gives you the next step, as Async.Next does, but it waits for the
+    network and for the time. When a wait fails, the step has the outcome Async.Failed, and its value is TimedOut or Gone.
+
+    From the first of these calls until Close, the runtime belongs to the poller, and Async.Next says Async.Invalid.
+    Deadlines come from Later. It takes nothing from the heap; Net.TCP does,
+    when it listens and connects. The calls return statuses of Async, or Busy, Gone or Broken from here, and change
+    nothing unless it is Async.Ok, except that Next lets tasks go on. *)
+MODULE AsyncIO;
+IMPORT Async, IO, Host, R := Reactor, E := Host.Events, S := Net.Status, TCP := Net.TCP;
+
+CONST
+  (** For `deadline`: wait without an end. *)
+  Never* = -1;
+  (** For `limit` of Next: wait until there is something to do. *)
+  Forever* = -1;
+  (** Another task waits for the same already: to read from this stream, or to write to it, or for a client of this listener. *)
+  Busy* = 120;
+  (** The system refused to watch the socket, or to wait. *)
+  Broken* = 121;
+  (** As the value of a step: the deadline came before the socket was ready. *)
+  TimedOut* = 122;
+  (** The socket is closed. As the value of a step: it was closed while the task waited. *)
+  Gone* = 123;
+
+  MaxWaits = Async.MaxCapacity;   (* No more tasks can wait than there are. *)
+  MaxMilliseconds = 2147483647;   (* the most that Host.Events.Wait takes; LIMITS.md#most-milliseconds *)
+  Millisecond = 1000000;
+  Reading = 0; Writing = 1;
+  (* How many tasks go on before Next looks at the sockets again; how many places it checks then; and how many it checks when no task can go on. *)
+  Batch = 16; Few = 8; Many = 128;   (* LIMITS.md#taking-turns *)
+  (* If there are more than Many, they are not all checked again before this time is over, and so much more for each. A check takes less than half a
+     microsecond, so this costs at most a twentieth of the time. *)
+  Pause = 10 * Millisecond; PauseEach = 10000;
+
+TYPE
+  Wait = RECORD task, ticket: INTEGER END;   (* task 0: nobody waits; ticket 0: without a deadline *)
+  (* One socket that is watched. The system allows one registration for each, so a reader and a writer share a place. *)
+  Place = RECORD
+    key: INTEGER;   (* what the system says when the socket is ready, or 0 if the place is free *)
+    next: INTEGER;  (* the next free place, or -1 *)
+    listens: BOOLEAN; listener: TCP.Listener; stream: TCP.Stream;   (* copies, which name the same socket *)
+    waits: ARRAY 2 OF Wait   (* LIMITS.md#reader-and-writer *)
+  END;
+  (** Watches the sockets that tasks wait for. It is not ready before Open. Use it with one runtime. Do not copy one that is open.
+      Declare it at module level, not in a procedure: it takes 8.4 MB of address space, but memory only for the places that are used. *)
+  Poller* = RECORD
+    set, probe: E.Handle; open: BOOLEAN;
+    owner: INTEGER;             (* the runtime that is reserved for this poller, or 0 *)
+    places: ARRAY MaxWaits OF Place;
+    lately: ARRAY MaxWaits OF INTEGER;   (* where the task with this remainder waited last *)
+    free, high, used: INTEGER;  (* the first place that is free again, or -1; all places from `high` on were never used; how many are used *)
+    keys: INTEGER;              (* how many keys were given out *)
+    timers: R.Loop;             (* tokens are 2 * place + side *)
+    credit: INTEGER;            (* how many tasks may go on before the sockets are polled again *)
+    cursor, unchecked: INTEGER; (* the next place to check, and how many this call of Next has not checked *)
+    again: INTEGER              (* when all may be checked again *)
+  END;
+
+(** A status, or the value of a step that failed, in words. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Async.Ok: s := "done"
+  | Async.Empty: s := "nothing to do now"
+  | Async.Full: s := "no room for another task, future or wait"
+  | Async.Forgotten: s := "the task of the step before was not told how to go on"
+  | Async.Untaken: s := "no room, because of results that nobody took"
+  | Async.Invalid: s := "an argument is out of range, or the task is not running"
+  | Async.Closed: s := "the runtime was shut down"
+  | Busy: s := "another task waits for this socket already"
+  | Broken: s := "the system refused to watch the socket"
+  | TimedOut: s := "the time ran out"
+  | Gone: s := "the socket was closed"
+  ELSE s := "unknown status"
+  END
+RETURN s
+END Describe;
+
+(** The time, in nanoseconds. It only means something beside other times from here. *)
+PROCEDURE Now*(): INTEGER;
+RETURN Async.FirstTime + Host.Monotonic()
+END Now;
+
+(** The time that is so many milliseconds from now on. Give it as `deadline`. A number below 0 counts as 0. *)
+PROCEDURE Later*(milliseconds: INTEGER): INTEGER;
+VAR now, time: INTEGER;
+BEGIN
+  now := Now();
+  IF milliseconds <= 0 THEN time := now
+  ELSIF milliseconds > (9223372036854775807 - now) DIV Millisecond THEN time := 9223372036854775807
+  ELSE time := now + milliseconds * Millisecond
+  END
+RETURN time
+END Later;
+
+(* ---- Places ---- *)
+
+PROCEDURE Refusal(status: INTEGER): INTEGER;
+BEGIN IF status = IO.Closed THEN status := Gone ELSE status := Broken END
+RETURN status
+END Refusal;
+
+(* The task goes on. If somebody cancelled it meanwhile, Async knows, and nobody needs to be told. *)
+PROCEDURE Wake(VAR p: Poller; VAR tasks: Async.Runtime; place, side, outcome, value: INTEGER);
+VAR status: INTEGER;
+BEGIN
+  IF p.places[place].waits[side].task # 0 THEN
+    status := Async.Resume(tasks, p.places[place].waits[side].task, outcome, value);
+    IF p.places[place].waits[side].ticket # 0 THEN status := R.Cancel(p.timers, p.places[place].waits[side].ticket) END;
+    p.places[place].waits[side].task := 0; p.places[place].waits[side].ticket := 0
+  END
+END Wake;
+
+(* Tell the system what is still waited for. If nobody waits any more, the place is free. *)
+PROCEDURE Settle(VAR p: Poller; VAR tasks: Async.Runtime; place: INTEGER);
+VAR status, side: INTEGER;
+BEGIN
+  IF (p.places[place].waits[Reading].task # 0) OR (p.places[place].waits[Writing].task # 0) THEN
+    IF p.places[place].waits[Reading].task # 0 THEN side := Reading ELSE side := Writing END;
+    status := TCP.Modify(p.set, p.places[place].stream, side + 1, p.places[place].key);
+    IF status # IO.Ok THEN Wake(p, tasks, place, side, Async.Failed, Refusal(status)) END
+  END;
+  IF (p.places[place].waits[Reading].task = 0) & (p.places[place].waits[Writing].task = 0) THEN
+    (* If the socket is closed, the system has forgotten it already. *)
+    IF p.places[place].listens THEN status := TCP.UnwatchListener(p.set, p.places[place].listener)
+    ELSE status := TCP.Unwatch(p.set, p.places[place].stream)
+    END;
+    p.places[place].key := 0; p.places[place].next := p.free; p.free := place; DEC(p.used)
+  END
+END Settle;
+
+(* Somebody may have closed the socket or cancelled the task, and then no event comes. Reading 0 bytes does not ask the system, so it is quick. *)
+PROCEDURE Check(VAR p: Poller; VAR tasks: Async.Runtime; place: INTEGER);
+VAR side, status, n: INTEGER; none: ARRAY 1 OF BYTE; left: BOOLEAN;
+BEGIN
+  IF p.places[place].key # 0 THEN
+    IF p.places[place].listens THEN status := TCP.Port(p.places[place].listener, n)
+    ELSE status := TCP.ReadSome(p.places[place].stream, none, 0, 0, n)
+    END;
+    left := FALSE;
+    FOR side := Reading TO Writing DO
+      IF p.places[place].waits[side].task # 0 THEN
+        IF status = IO.Closed THEN Wake(p, tasks, place, side, Async.Failed, Gone); left := TRUE
+        ELSIF Async.Status(tasks, p.places[place].waits[side].task) # Async.Waiting THEN
+          Wake(p, tasks, place, side, Async.Cancelled, 0); left := TRUE
+        END
+      END
+    END;
+    IF left THEN Settle(p, tasks, place) END
+  END
+END Check;
+
+PROCEDURE CheckSome(VAR p: Poller; VAR tasks: Async.Runtime; count: INTEGER);
+BEGIN
+  IF count > p.unchecked THEN count := p.unchecked END;
+  WHILE count > 0 DO
+    IF p.cursor >= p.high THEN p.cursor := 0 END;
+    Check(p, tasks, p.cursor); INC(p.cursor); DEC(p.unchecked); DEC(count)
+  END
+END CheckSome;
+
+(* The place of a stream that is watched already, or -1. A stream does not say which one it is. So put it alone into another set of the system, and
+   see which of our copies can be taken out there. That asks the system only once, for the right one. Mostly it is where the task waited last. *)
+PROCEDURE Same(VAR p: Poller; VAR stream: TCP.Stream; guess: INTEGER): INTEGER;
+VAR place, next, found, status: INTEGER;
+BEGIN
+  found := -1; place := guess; next := 0;
+  IF TCP.Watch(p.probe, stream, TCP.Readable, 1) = IO.Ok THEN
+    WHILE (next <= p.high) & (found < 0) DO
+      IF (p.places[place].key # 0) & ~p.places[place].listens & (TCP.Unwatch(p.probe, p.places[place].stream) = IO.Ok) THEN found := place END;
+      place := next; INC(next); IF place = p.high THEN place := guess END
+    END;
+    IF found < 0 THEN status := TCP.Unwatch(p.probe, stream) END
+  END
+RETURN found
+END Same;
+
+(* ---- Waits ---- *)
+
+(* The poller serves one runtime, from the first use until Close. Another one, or one that another poller serves, is refused. *)
+PROCEDURE Serves(VAR p: Poller; VAR tasks: Async.Runtime): BOOLEAN;
+BEGIN
+  IF p.open & (p.owner = 0) & (Async.Reserve(tasks) = Async.Ok) THEN p.owner := Async.Identity(tasks) END
+RETURN p.open & (p.owner # 0) & (p.owner = Async.Identity(tasks))
+END Serves;
+
+(** Let the task of this step go on after so many milliseconds, 0 to 2147483647, with the new context. Invalid if the number is outside that range, as
+    a time from Later is, or if the task is not Running. *)
+PROCEDURE Sleep*(VAR poller: Poller; VAR tasks: Async.Runtime; step: Async.Step; milliseconds, context: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Async.Invalid;
+  IF Serves(poller, tasks) & (milliseconds >= 0) & (milliseconds <= MaxMilliseconds) THEN
+    status := Async.Sleep(tasks, step, Later(milliseconds), context)
+  END
+RETURN status
+END Sleep;
+
+PROCEDURE Allowed(VAR p: Poller; VAR tasks: Async.Runtime; step: Async.Step; deadline: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Serves(p, tasks) OR ~Async.IsRunning(tasks, step)
+    OR (deadline # Never) & (deadline < Async.FirstTime) THEN status := Async.Invalid
+  ELSIF (p.free < 0) & (p.high = MaxWaits) THEN status := Async.Full
+  ELSE status := Async.Ok
+  END
+RETURN status
+END Allowed;
+
+(* A key is never used twice, and its remainder is the next free place. *)
+PROCEDURE NewKey(VAR p: Poller): INTEGER;
+VAR place: INTEGER;
+BEGIN
+  INC(p.keys); IF p.free < 0 THEN place := p.high ELSE place := p.free END
+RETURN p.keys * MaxWaits + place
+END NewKey;
+
+(* The system watches the socket under this new key, so its place is taken. *)
+PROCEDURE Take(VAR p: Poller; key: INTEGER): INTEGER;
+VAR place: INTEGER;
+BEGIN
+  place := key MOD MaxWaits; INC(p.used); p.places[place].key := key;
+  IF place = p.high THEN INC(p.high) ELSE p.free := p.places[place].next END
+RETURN place
+END Take;
+
+PROCEDURE Rest(VAR p: Poller; VAR tasks: Async.Runtime; step: Async.Step; place, side, deadline, context: INTEGER);
+VAR ticket: INTEGER;
+BEGIN
+  ASSERT(Async.Suspend(tasks, step, context) = Async.Ok); ticket := 0;
+  IF deadline # Never THEN ASSERT(R.Schedule(p.timers, 2 * place + side, deadline, ticket) = R.Ok) END;
+  p.places[place].waits[side].task := step.id; p.places[place].waits[side].ticket := ticket;
+  p.lately[step.id MOD MaxWaits] := place
+END Rest;
+
+PROCEDURE AwaitStream(VAR p: Poller; VAR tasks: Async.Runtime; step: Async.Step; VAR stream: TCP.Stream;
+                      side, deadline, context: INTEGER): INTEGER;
+VAR status, place, key: INTEGER;
+BEGIN
+  status := Allowed(p, tasks, step, deadline);
+  IF status = Async.Ok THEN
+    key := NewKey(p); status := TCP.Watch(p.set, stream, side + 1, key); place := -1;
+    IF status = IO.InvalidRange THEN   (* It is watched already, perhaps for a task that was cancelled. *)
+      place := Same(p, stream, p.lately[step.id MOD MaxWaits]);
+      IF place >= 0 THEN
+        Check(p, tasks, place);
+        IF p.places[place].key = 0 THEN place := -1; key := NewKey(p); status := TCP.Watch(p.set, stream, side + 1, key) END
+      END
+    END;
+    IF status = IO.Ok THEN
+      place := Take(p, key); p.places[place].listens := FALSE; p.places[place].stream := stream;
+      Rest(p, tasks, step, place, side, deadline, context)
+    ELSIF place < 0 THEN status := Refusal(status)
+    ELSIF p.places[place].waits[side].task # 0 THEN status := Busy
+    ELSE
+      status := TCP.Modify(p.set, stream, TCP.Both, p.places[place].key);
+      IF status = IO.Ok THEN Rest(p, tasks, step, place, side, deadline, context) ELSE status := Refusal(status) END
+    END
+  END
+RETURN status
+END AwaitStream;
+
+(*! The two last numbers are easy to exchange: first the time, then the context. A deadline that is no time from Now or Later, such as a
+    context or a number of milliseconds, is Invalid. *)
+(** Let the task of this step go on with the new context when there is something to read, or when the other side has closed or failed. Then call
+    TCP.ReadSome; it can still say IO.WouldBlock, so wait again.
+
+    `deadline`: such as Later(30000), or Never. When it comes first, the step has the outcome Async.Failed and the value TimedOut.
+    Another task can wait to write to the same stream. Busy if one waits to read from it. Gone if it is closed. Invalid if the task is not Running,
+    or if `deadline` is no time. *)
+PROCEDURE AwaitRead*(VAR poller: Poller; VAR tasks: Async.Runtime; step: Async.Step; VAR stream: TCP.Stream;
+                     deadline, context: INTEGER): INTEGER;
+RETURN AwaitStream(poller, tasks, step, stream, Reading, deadline, context)
+END AwaitRead;
+
+(** Let the task of this step go on with the new context when there is room to write, or when a connect that you began has ended: then call
+    TCP.Finish. Everything else is as with AwaitRead. *)
+PROCEDURE AwaitWrite*(VAR poller: Poller; VAR tasks: Async.Runtime; step: Async.Step; VAR stream: TCP.Stream;
+                      deadline, context: INTEGER): INTEGER;
+RETURN AwaitStream(poller, tasks, step, stream, Writing, deadline, context)
+END AwaitWrite;
+
+(*! If TCP.Accept fails because the program has too many files open, the client stays in line, and this would come back at once, again and again.
+    Let the task Sleep a moment instead. *)
+(** Let the task of this step go on with the new context when a client wants to connect. Then call TCP.Accept; it can still say IO.WouldBlock.
+    `deadline` is as with AwaitRead. Busy if another task waits for clients of this listener. *)
+PROCEDURE AwaitClient*(VAR poller: Poller; VAR tasks: Async.Runtime; step: Async.Step; VAR listener: TCP.Listener;
+                       deadline, context: INTEGER): INTEGER;
+VAR status, place, key: INTEGER;
+BEGIN
+  status := Allowed(poller, tasks, step, deadline);
+  IF status = Async.Ok THEN
+    key := NewKey(poller); status := TCP.WatchListener(poller.set, listener, key);
+    IF status = IO.InvalidRange THEN   (* It is watched already, perhaps for a task that was cancelled. *)
+      FOR place := 0 TO poller.high - 1 DO IF poller.places[place].listens THEN Check(poller, tasks, place) END END;
+      key := NewKey(poller); status := TCP.WatchListener(poller.set, listener, key)
+    END;
+    IF status = IO.Ok THEN
+      place := Take(poller, key); poller.places[place].listens := TRUE; poller.places[place].listener := listener;
+      Rest(poller, tasks, step, place, Reading, deadline, context)
+    ELSIF status = IO.InvalidRange THEN status := Busy
+    ELSE status := Refusal(status)
+    END
+  END
+RETURN status
+END AwaitClient;
+
+(** End the wait of a task. It goes on with the context that it gave, and its step has the outcome Async.Cancelled. The socket stays open. Invalid if
+    the task does not wait here. To end the task itself, use Async.Cancel. *)
+PROCEDURE Stop*(VAR poller: Poller; VAR tasks: Async.Runtime; task: INTEGER): INTEGER;
+VAR place, side, status: INTEGER;
+BEGIN
+  status := Async.Invalid; place := 0;
+  IF poller.open & (poller.owner = Async.Identity(tasks)) & (Async.Status(tasks, task) = Async.Waiting) THEN
+    WHILE (place < poller.high) & (status # Async.Ok) DO
+      FOR side := Reading TO Writing DO
+        IF (poller.places[place].key # 0) & (poller.places[place].waits[side].task = task) THEN
+          Wake(poller, tasks, place, side, Async.Cancelled, 0); Settle(poller, tasks, place); status := Async.Ok
+        END
+      END;
+      INC(place)
+    END
+  END
+RETURN status
+END Stop;
+
+(* ---- The loop ---- *)
+
+(* Wait for one socket and let its tasks go on. *)
+PROCEDURE Poll(VAR p: Poller; VAR tasks: Async.Runtime; milliseconds: INTEGER): INTEGER;
+VAR status, key, flags, place: INTEGER; failed: BOOLEAN;
+BEGIN
+  status := S.FromHost(E.Wait(p.set, milliseconds, key, flags));
+  IF status = IO.Ok THEN
+    place := key MOD MaxWaits;
+    IF p.places[place].key = key THEN
+      failed := flags >= 4;   (* an error or a hangup concerns both, LIMITS.md#error-flag; the next call of Net.TCP says what it is *)
+      IF failed OR ODD(flags) THEN Wake(p, tasks, place, Reading, Async.Succeeded, 0) END;
+      IF failed OR ODD(flags DIV 2) THEN Wake(p, tasks, place, Writing, Async.Succeeded, 0) END;
+      Settle(p, tasks, place)
+    END
+  END
+RETURN status
+END Poll;
+
+PROCEDURE Expire(VAR p: Poller; VAR tasks: Async.Runtime; now: INTEGER);
+VAR token: INTEGER;
+BEGIN
+  WHILE R.Next(p.timers, now, token) = R.Ok DO
+    p.places[token DIV 2].waits[token MOD 2].ticket := 0;
+    Wake(p, tasks, token DIV 2, token MOD 2, Async.Failed, TimedOut); Settle(p, tasks, token DIV 2)
+  END
+END Expire;
+
+(* The earlier of two times, of which -1 is none. *)
+PROCEDURE Earlier(a, b: INTEGER): INTEGER;
+BEGIN IF (a < 0) OR (b >= 0) & (b < a) THEN a := b END
+RETURN a
+END Earlier;
+
+(* How many milliseconds from `now` until `time`, rounded up, so that nobody wakes too early; -1 is no time. *)
+PROCEDURE Until(time, now: INTEGER): INTEGER;
+VAR milliseconds: INTEGER;
+BEGIN
+  milliseconds := MaxMilliseconds;
+  IF (time >= 0) & (time <= now) THEN milliseconds := 0
+  ELSIF (time >= 0) & ((time - now - 1) DIV Millisecond < MaxMilliseconds) THEN milliseconds := (time - now - 1) DIV Millisecond + 1
+  END
+RETURN milliseconds
+END Until;
+
+(*! `limit` counts milliseconds from now, while the deadlines of the waits are times. A time in its place, such as Later(100), is Invalid. *)
+(** Give the next step to do, as Async.Next does, and wait for it if need be. Ready tasks and ready sockets take turns, so neither holds up the other.
+
+    `limit`: the most milliseconds to wait, 0 to 2147483647, or Forever. Async.Ok: `step` says what to do. Async.Empty: nothing to do within that
+    time; it comes at once if no task sleeps or waits for a socket, because then nothing will ever happen by itself. Async.Forgotten: the task of the step
+    before was not told how to go on. Async.Closed: the runtime was shut down. Otherwise Async.Invalid or Broken. *)
+PROCEDURE Next*(VAR poller: Poller; VAR tasks: Async.Runtime; limit: INTEGER; VAR step: Async.Step): INTEGER;
+VAR status, now, stop, wake, polled, most, events: INTEGER; done: BOOLEAN;
+BEGIN
+  IF ~Serves(poller, tasks) OR (limit < Forever) OR (limit > MaxMilliseconds) THEN
+    status := Async.Invalid
+  ELSE
+    IF limit = Forever THEN stop := -1 ELSE stop := Later(limit) END;
+    status := Async.Empty; done := FALSE;
+    poller.unchecked := poller.high;   (* Since the last call, somebody may have closed a socket or cancelled a task. *)
+    IF poller.credit > 0 THEN DEC(poller.credit); status := Async.NextReserved(tasks, Now(), step) END;
+    WHILE (status = Async.Empty) & ~done DO
+      (* See which sockets are ready, without waiting, and let their tasks go on. All of them, before a deadline ends: a wait that begins anew puts
+         its socket behind the others, so with a limit here it could stay behind them for ever. A socket is ready for two things at most. *)
+      polled := 0; most := 2 * poller.used; events := IO.Ok;
+      WHILE (poller.used > 0) & (polled < most) & (events = IO.Ok) DO events := Poll(poller, tasks, 0); INC(polled) END;
+      now := Now(); Expire(poller, tasks, now); CheckSome(poller, tasks, Few);
+      status := Async.NextReserved(tasks, now, step); poller.credit := Batch;
+      IF status = Async.Empty THEN
+        IF (events # IO.Ok) & (events # IO.WouldBlock) THEN status := Broken
+        ELSIF (stop >= 0) & (now >= stop) THEN done := TRUE
+        ELSIF (poller.unchecked > 0) & ((poller.high <= Many) OR (now >= poller.again)) THEN
+          CheckSome(poller, tasks, Many); IF poller.unchecked = 0 THEN poller.again := now + Pause + poller.high * PauseEach END
+        ELSE
+          wake := -1; ASSERT(Async.NextDeadline(tasks, wake) = Async.Ok); wake := Earlier(wake, R.NextDeadline(poller.timers));
+          IF (wake < 0) & (poller.used = 0) THEN done := TRUE   (* Nothing will ever happen. *)
+          ELSE
+            IF poller.unchecked > 0 THEN wake := Earlier(wake, poller.again) END;
+            events := Poll(poller, tasks, Until(Earlier(wake, stop), now));
+            IF (events # IO.Ok) & (events # IO.WouldBlock) THEN status := Broken END
+          END
+        END
+      END
+    END
+  END
+RETURN status
+END Next;
+
+(* ---- Opening and closing ---- *)
+
+(** Open a poller. Async.Invalid if it is open already, Broken if the system refused. Close it at the end. *)
+PROCEDURE Open*(VAR poller: Poller): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF poller.open THEN status := Async.Invalid
+  ELSIF S.FromHost(E.Create(poller.set)) # IO.Ok THEN status := Broken
+  ELSIF S.FromHost(E.Create(poller.probe)) # IO.Ok THEN status := E.Close(poller.set); status := Broken
+  ELSE
+    (* All places are empty now: they start so, and Close leaves them so. *)
+    poller.free := -1; poller.high := 0; poller.used := 0; poller.owner := 0;
+    poller.credit := 0; poller.cursor := 0; poller.unchecked := 0; poller.again := 0;
+    ASSERT(R.Open(poller.timers, MaxWaits) = R.Ok);
+    poller.open := TRUE; status := Async.Ok
+  END
+RETURN status
+END Open;
+
+(** Close a poller. Tasks that still wait for a socket go on, with the outcome Async.Cancelled. The sockets stay open, and you can
+    use Async.Next again. Async.Invalid if the poller is not open or serves another runtime. *)
+PROCEDURE Close*(VAR poller: Poller; VAR tasks: Async.Runtime): INTEGER;
+VAR status, place: INTEGER;
+BEGIN
+  IF ~poller.open OR (poller.owner # 0) & (poller.owner # Async.Identity(tasks)) THEN status := Async.Invalid
+  ELSE
+    IF poller.owner # 0 THEN ASSERT(Async.Release(tasks) = Async.Ok) END;
+    FOR place := 0 TO poller.high - 1 DO
+      Wake(poller, tasks, place, Reading, Async.Cancelled, 0); Wake(poller, tasks, place, Writing, Async.Cancelled, 0);
+      poller.places[place].key := 0
+    END;
+    ASSERT(R.Shutdown(poller.timers) = R.Ok); ASSERT(R.Pending(poller.timers) = 0); poller.open := FALSE; poller.used := 0;
+    status := E.Close(poller.probe); IF S.FromHost(E.Close(poller.set)) = IO.Ok THEN status := Async.Ok ELSE status := Broken END
+  END
+RETURN status
+END Close;
+END AsyncIO.

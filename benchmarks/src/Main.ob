@@ -1,0 +1,91 @@
+(* What does a server cost while its clients are silent, and what does one busy client pay for the silent ones?
+   Each connection has both ends here, so 10000 of them need 20000 open files: ulimit -n 21000. With fewer it stops
+   earlier. macOS allows about 10000. *)
+MODULE Main;
+IMPORT Async, AsyncIO, Host, IO, IP := Net.IP, TCP := Net.TCP, Text, Console := IO.Console;
+
+CONST Most = 10000; Rounds = 20000;
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; listener: TCP.Listener; here: IP.Endpoint; clients, servers: ARRAY Most + 1 OF TCP.Stream;
+    count: INTEGER; step: Async.Step;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Say;
+
+(* FALSE if the system gives no more files. *)
+PROCEDURE Connect(i: INTEGER): BOOLEAN;
+VAR status, accepted: INTEGER;
+BEGIN
+  status := TCP.Connect(clients[i], here); accepted := IO.Failed;
+  IF (status = IO.Ok) OR (status = IO.WouldBlock) THEN
+    REPEAT accepted := TCP.Accept(listener, servers[i]) UNTIL accepted # IO.WouldBlock;
+    IF accepted = IO.Ok THEN WHILE status = IO.WouldBlock DO status := TCP.Finish(clients[i]) END; ASSERT(status = IO.Ok) END
+  END
+RETURN accepted = IO.Ok
+END Connect;
+
+(* Up to n silent connections, each with a task that waits for a minute. *)
+PROCEDURE Grow(n: INTEGER): BOOLEAN;
+VAR task: INTEGER; more: BOOLEAN;
+BEGIN
+  more := TRUE;
+  WHILE more & (count < n) DO
+    more := Connect(count);
+    IF more THEN
+      ASSERT(Async.Spawn(tasks, count, task) = Async.Ok);
+      ASSERT(AsyncIO.Next(poller, tasks, 0, step) = Async.Ok);
+      ASSERT(AsyncIO.AwaitRead(poller, tasks, step, servers[count], AsyncIO.Later(600000), count) = Async.Ok); INC(count)
+    END
+  END
+RETURN more
+END Grow;
+
+(* One byte there and back, with a wait on both sides. *)
+PROCEDURE Busy(n: INTEGER);
+VAR one: ARRAY 1 OF BYTE; k, got, start, task: INTEGER; result: Async.Result;
+BEGIN
+  ASSERT(Connect(n)); ASSERT(Async.Spawn(tasks, n, task) = Async.Ok); ASSERT(AsyncIO.Next(poller, tasks, 0, step) = Async.Ok); start := Host.Monotonic();
+  FOR k := 1 TO Rounds DO
+    ASSERT(AsyncIO.AwaitRead(poller, tasks, step, servers[n], AsyncIO.Later(60000), n) = Async.Ok);
+    ASSERT(TCP.WriteSome(clients[n], one, 0, 1, got) = IO.Ok);
+    ASSERT(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok); ASSERT(step.id = task);
+    ASSERT(TCP.ReadSome(servers[n], one, 0, 1, got) = IO.Ok)
+  END;
+  Say(Text.FromInt(count) + " silent, one busy: " + Text.FromInt((Host.Monotonic() - start) DIV Rounds) + " ns for each wait and byte");
+  ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(tasks, task, result) = Async.Ok);
+  ASSERT(TCP.Close(clients[n]) = IO.Ok); ASSERT(TCP.Close(servers[n]) = IO.Ok)
+END Busy;
+
+(* A second wait for the last stream, while a reader waits for it already: the poller must find it. *)
+PROCEDURE Second;
+VAR k, start, task: INTEGER; result: Async.Result;
+BEGIN
+  ASSERT(Async.Spawn(tasks, 0, task) = Async.Ok); ASSERT(AsyncIO.Next(poller, tasks, 0, step) = Async.Ok); start := Host.Monotonic();
+  FOR k := 1 TO 1000 DO
+    ASSERT(AsyncIO.AwaitWrite(poller, tasks, step, servers[count - 1], AsyncIO.Never, 0) = Async.Ok);
+    ASSERT(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok); ASSERT(step.id = task)
+  END;
+  Say(Text.FromInt(count) + " silent, a reader and a writer on the last one: " +
+    Text.FromInt((Host.Monotonic() - start) DIV 1000) + " ns for each wait");
+  ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(tasks, task, result) = Async.Ok)
+END Second;
+
+PROCEDURE Measure(n: INTEGER);
+BEGIN
+  IF Grow(n) THEN
+    Busy(n); Second; Say(Text.FromInt(n) + " silent: now silence for 10 seconds"); ASSERT(AsyncIO.Next(poller, tasks, 10000, step) = Async.Empty)
+  ELSE Say("no more files after " + Text.FromInt(count) + " connections; see ulimit -n")
+  END
+END Measure;
+
+PROCEDURE main(): INTEGER;
+VAR address: IP.Address; port: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); ASSERT(TCP.Listen(listener, here, 64) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok);
+  IP.EndpointAddress(here, address); ASSERT(IP.MakeEndpoint(address, port, here));
+  ASSERT(Async.Open(tasks, Async.MaxCapacity) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  Measure(1); Measure(1000); Measure(4000); Measure(Most); Say("done")
+RETURN 0
+END main;
+END Main.
