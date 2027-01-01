@@ -1,6 +1,7 @@
 # AsyncIO.Files
 
-Run bounded whole-file operations in isolated Linux worker processes.
+Run bounded whole-file operations in isolated worker processes. On Linux
+they need Linux 5.9 or later.
 The parent uses a nonblocking pipe pair, readiness set and process handle
 per operation. Each worker owns its file descriptor. No background thread,
 foreign shim or borrowed caller array crosses the process boundary.
@@ -75,11 +76,11 @@ separate work. Apply application deadlines and bound active operations.
 Run from the package root.
 
 ```sh
-python3 tests/files/check.py --compiler /path/to/oberon --host /path/to/platform
+oberon run --member tests/files
 ```
 
 The isolated test executable doubles as its own helper. The public client
 exercises two concurrent operations, exact-limit binary round trips,
 short-output retry, missing and oversized files, invalid counts, stale
 copies, launch failure, both cancellation paths and zero-length files.
-Python independently verifies the written bytes after each run.
+The client checks every byte of the exact-limit readback.

@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE AsyncIO.Files;
 IMPORT A := Async, W := Workers, F := Host.Files, C := Host.Console, P := Host.Process;
 
@@ -7,7 +9,9 @@ CONST
   HostOk = 0; HostEnd = 1; NoReason = 0;
   ReadRequest = 1; WriteRequest = 2;
 
-TYPE Operation* = RECORD
+TYPE
+(** Owned worker and future state. Keep in place while active. *)
+Operation* = RECORD
   job: W.Job;
   id, size, owner: INTEGER;
   reading, active, available: BOOLEAN
@@ -54,6 +58,7 @@ END WriteFile;
 
 (* Invoke from the dedicated file helper's Main.main. Never dispatch
    ordinary application command lines into this privileged entry point. *)
+(** Run the isolated file worker protocol. *)
 PROCEDURE Serve*(): INTEGER;
 VAR path: STRING; data: ARRAY W.Limit+1 OF BYTE; used, n, rc, result: INTEGER;
 BEGIN
@@ -65,7 +70,8 @@ BEGIN
     UNTIL (rc # HostOk) OR (used = LEN(data)) OR (n = 0);
     IF (rc = HostEnd) & (used > 0) & (used <= W.Limit) THEN
       IF (data[0] = ReadRequest) & (used = 1) THEN result := ReadFile(path, data)
-      ELSIF (data[0] = WriteRequest) & (used >= 3) & (used-3 = data[1]*256 + data[2]) THEN result := WriteFile(path, data, used) END
+      (* File frame header. LIMITS.md#frame *)
+  ELSIF (data[0] = WriteRequest) & (used >= 3) & (used-3 = data[1]*256 + data[2]) THEN result := WriteFile(path, data, used) END
     END
   END
 RETURN result
@@ -90,6 +96,7 @@ BEGIN
 RETURN code
 END Begin;
 
+(** Start a bounded file read in a worker. *)
 PROCEDURE Read*(VAR op: Operation; VAR rt: A.Runtime; helper, path: STRING;
                 VAR future: INTEGER): INTEGER;
 VAR request: ARRAY 1 OF BYTE;
@@ -97,6 +104,7 @@ BEGIN request[0] := ReadRequest
 RETURN Begin(op, rt, helper, path, request, 1, future)
 END Read;
 
+(** Start a bounded file write in a worker. *)
 PROCEDURE Write*(VAR op: Operation; VAR rt: A.Runtime; helper, path: STRING;
                  src: ARRAY OF BYTE; used: INTEGER; VAR future: INTEGER): INTEGER;
 VAR request: ARRAY W.Limit OF BYTE; i, code: INTEGER;
@@ -111,10 +119,12 @@ BEGIN
 RETURN code
 END Write;
 
+(** Report whether the file operation remains active. *)
 PROCEDURE Active*(VAR op: Operation): BOOLEAN;
 RETURN op.active
 END Active;
 
+(** Cancel the pending operation. *)
 PROCEDURE Cancel*(VAR op: Operation): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -123,12 +133,14 @@ BEGIN
 RETURN status
 END Cancel;
 
+(** Advance the file worker using its owning runtime. *)
 PROCEDURE Poll*(VAR op: Operation; VAR rt: A.Runtime; timeoutMillis: INTEGER): INTEGER;
 VAR rc, code, state, outcome, value: INTEGER;
 BEGIN
   code := A.Invalid;
   IF op.active & (op.owner = A.Identity(rt))
-      & (timeoutMillis >= 0) & (timeoutMillis <= 2147483647) THEN
+      (* Host timeout range. LIMITS.md#timeout *)
+    & (timeoutMillis >= 0) & (timeoutMillis <= 2147483647) THEN
     state := A.Status(rt, op.id);
     IF state # A.Pending THEN rc := W.Cancel(op.job) END;
     rc := W.Poll(op.job, timeoutMillis);
@@ -141,7 +153,8 @@ BEGIN
         IF rc = W.Cancelled THEN outcome := A.Cancelled
         ELSIF rc # W.Ok THEN
           value := W.ExitCode(op.job);
-          IF (value <= 0) OR (value > 255) THEN value := Interrupted END
+          (* Exit status range. LIMITS.md#exit-status *)
+    IF (value <= 0) OR (value > 255) THEN value := Interrupted END
         ELSIF op.reading & (W.Count(op.job) <= Limit) THEN
           value := W.Count(op.job); op.available := TRUE; outcome := A.Succeeded
         ELSIF ~op.reading & (W.Count(op.job) = 0) THEN
@@ -154,6 +167,7 @@ BEGIN
 RETURN code
 END Poll;
 
+(** Copy a completed file read into caller storage. *)
 PROCEDURE Copy*(VAR op: Operation; id: INTEGER; VAR dst: ARRAY OF BYTE;
                 VAR written: INTEGER): INTEGER;
 VAR code: INTEGER;

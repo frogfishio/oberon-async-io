@@ -1,0 +1,151 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE AsyncIO.WatchDriver;
+IMPORT A := Async.Structured, T := AsyncIO.Watches,
+       C := AsyncIO.Dispatch, N := Host.Net, TCP := Net.TCP, Time;
+
+CONST
+  Ok* = A.Ok; Pending* = A.Pending; Busy* = A.Busy; Stale* = A.Stale;
+  Full* = A.Full; Invalid* = A.Invalid; Closed* = A.Closed; Exhausted* = A.Exhausted;
+  Failed* = A.Failed; NoSpace* = A.NoSpace;
+  Ready* = 20; Drained* = 21; Stranded* = 22; NoMemory* = 23; TooLarge* = 24;
+  Last = 9223372036854775807;
+TYPE
+  Config* = C.Config;
+  Source* = C.Source;
+  Connection* = C.Connection;
+  Watch* = C.Watch;
+  State* = C.State;
+  Completion* = C.Completion;
+  Renewal* = C.Renewal;
+  (** One wait owner. Never copy a live driver. *)
+  Driver* = RECORD core: C.Driver END;
+
+(** Claim a context and create its only wait set. *)
+PROCEDURE Open*(VAR d: Driver; VAR c: A.Context; config: Config): INTEGER;
+RETURN C.Open(d.core,c,config) END Open;
+
+(** Run the same scheduler without OS endpoints or a blocking wait. *)
+PROCEDURE OpenSimulated*(VAR d: Driver; VAR c: A.Context; config: Config): INTEGER;
+RETURN C.OpenSimulated(d.core,c,config) END OpenSimulated;
+
+(** One coalescing work slot, one socket. *)
+PROCEDURE Register*(VAR d: Driver; VAR c: A.Context; label: INTEGER;
+                    VAR source: Source): INTEGER;
+VAR options: C.Settings;
+RETURN C.Register(d.core,c,label,options,NIL,source) END Register;
+
+(** Permanent label convenience. Use Register for dynamic ownership. *)
+PROCEDURE Add*(VAR d: Driver; VAR c: A.Context; label: INTEGER): INTEGER;
+VAR source: Source;
+RETURN Register(d,c,label,source) END Add;
+
+(** Delay-safe post. A recycled label cannot receive its predecessor's work. *)
+PROCEDURE PostSource*(VAR d: Driver; VAR c: A.Context; source: Source): INTEGER;
+RETURN C.PostSource(d.core,c,source) END PostSource;
+
+(** Withdraw pending local work. Live and uncollected operations pin the source. *)
+PROCEDURE Retire*(VAR d: Driver; VAR c: A.Context; source: Source): INTEGER;
+RETURN C.Retire(d.core,c,source,NIL) END Retire;
+
+(** Make one local continuation eligible. Repeated posts coalesce. *)
+PROCEDURE Post*(VAR d: Driver; VAR c: A.Context; label: INTEGER): INTEGER;
+RETURN C.Post(d.core,c,label) END Post;
+
+(** Borrow until DetachSocket. No async credit or scope is held while idle. *)
+PROCEDURE AttachSocket*(VAR d: Driver; VAR c: A.Context; source: Source;
+                        VAR socket: N.Handle; interest: INTEGER; VAR h: Connection): INTEGER;
+RETURN C.AttachSocket(d.core,c,source,socket,interest,h) END AttachSocket;
+
+(** AttachSocket for a connected or pending Net.TCP stream. *)
+PROCEDURE AttachStream*(VAR d: Driver; VAR c: A.Context; source: Source;
+                        VAR stream: TCP.Stream; interest: INTEGER; VAR h: Connection): INTEGER;
+RETURN C.AttachStream(d.core,c,source,stream,interest,h) END AttachStream;
+
+(** AttachSocket for a Net.TCP listener, whose only interest is Read. *)
+PROCEDURE AttachListener*(VAR d: Driver; VAR c: A.Context; source: Source;
+                          VAR listener: TCP.Listener; VAR h: Connection): INTEGER;
+RETURN C.AttachListener(d.core,c,source,listener,h) END AttachListener;
+
+(** Keep the borrow intact on failed removal. The caller closes the socket. *)
+PROCEDURE DetachSocket*(VAR d: Driver; VAR c: A.Context; h: Connection): INTEGER;
+RETURN C.DetachSocket(d.core,c,h) END DetachSocket;
+
+(** Admit a fresh operation. Reuse an unchanged membership without a host call. *)
+PROCEDURE WatchOn*(VAR d: Driver; VAR c: A.Context; connection: Connection; scope: A.Scope;
+                   interest,deadline: INTEGER; VAR h: Watch; VAR event: A.Event): INTEGER;
+RETURN C.WatchOn(d.core,c,connection,scope,interest,deadline,h,event) END WatchOn;
+
+(** Register a borrowed socket. The generated cookie changes with every interest. *)
+PROCEDURE StartWatch*(VAR d: Driver; VAR c: A.Context; label: INTEGER; scope: A.Scope;
+                      VAR socket: N.Handle; interest,deadline: INTEGER;
+                      VAR h: Watch; VAR event: A.Event): INTEGER;
+RETURN C.StartWatch(d.core,c,label,scope,socket,interest,deadline,h,event) END StartWatch;
+
+(** Validate the current notification before an effect. *)
+PROCEDURE CheckWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; cookie,now: INTEGER): INTEGER;
+RETURN C.CheckWatch(d.core,c,h,cookie,now) END CheckWatch;
+
+(** CheckWatch and one read of the watched socket in a single step. On Ok status
+    holds the IO outcome. n is committed even if the watch is then cancelled. *)
+PROCEDURE ReadSome*(VAR d: Driver; VAR c: A.Context; h: Watch; cookie,now: INTEGER;
+                    VAR dst: ARRAY OF BYTE; VAR n,status: INTEGER): INTEGER;
+RETURN C.ReadSome(d.core,c,h,cookie,now,dst,n,status) END ReadSome;
+
+(** CheckWatch and one write to the watched socket in a single step. After a
+    short transfer send only what follows the first n bytes. *)
+PROCEDURE WriteSome*(VAR d: Driver; VAR c: A.Context; h: Watch; cookie,now: INTEGER;
+                     src: ARRAY OF BYTE; VAR n,status: INTEGER): INTEGER;
+RETURN C.WriteSome(d.core,c,h,cookie,now,src,n,status) END WriteSome;
+
+(** Move or disarm a watch timer. The registration and cookie stay unchanged. *)
+PROCEDURE RescheduleWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; deadline,now: INTEGER): INTEGER;
+RETURN C.RescheduleWatch(d.core,c,h,deadline,now) END RescheduleWatch;
+
+(** Invalidate queued readiness only after successful modification. *)
+PROCEDURE ChangeWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; interest,now: INTEGER): INTEGER;
+RETURN C.ChangeWatch(d.core,c,h,interest,now) END ChangeWatch;
+
+(** On Pending the driver owns detach retries. *)
+PROCEDURE FinishWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; now,outcome,reason: INTEGER): INTEGER;
+RETURN C.FinishWatch(d.core,c,h,now,outcome,reason) END FinishWatch;
+
+(** Return a detached watch's receipt once. *)
+PROCEDURE TakeWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; VAR report: T.Report): INTEGER;
+RETURN C.TakeWatch(d.core,c,h,report) END TakeWatch;
+
+(** Take one persistent timeout and replace h and event on success only. *)
+PROCEDURE RenewTimeout*(VAR d: Driver; VAR c: A.Context; connection: Connection;
+                        scope: A.Scope; deadline: INTEGER; VAR h: Watch;
+                        VAR event: A.Event; VAR report: T.Report): INTEGER;
+RETURN C.RenewTimeout(d.core,c,connection,scope,deadline,h,event,report) END RenewTimeout;
+
+(** Renew a prefix in order. Ok requires checking each item's status. *)
+PROCEDURE RenewBatch*(VAR d: Driver; VAR c: A.Context; VAR items: ARRAY OF Renewal;
+                      count: INTEGER): INTEGER;
+RETURN C.RenewBatch(d.core,c,items,count) END RenewBatch;
+
+(** Non-consuming scheduler and provider ledger. *)
+PROCEDURE Inspect*(VAR d: Driver; VAR c: A.Context; now: INTEGER; VAR s: State): INTEGER;
+RETURN C.Inspect(d.core,c,now,s) END Inspect;
+
+(** Perform at most one wait and dispatch at most one source or one task. *)
+PROCEDURE Turn*(VAR d: Driver; VAR c: A.Context; clock: Time.Clock; capNs: INTEGER;
+                VAR step: A.Step; VAR state: State): INTEGER;
+RETURN C.Turn(d.core,c,clock,capNs,step,state,NIL) END Turn;
+
+(** Turn plus up to maintenance-1 additional detached watches on Ready.
+    Take each extra watch once. Only the first count entries are written. *)
+PROCEDURE TurnBatch*(VAR d: Driver; VAR c: A.Context; clock: Time.Clock; capNs: INTEGER;
+                     VAR step: A.Step; VAR state: State;
+                     VAR extra: ARRAY OF Completion; VAR count: INTEGER): INTEGER;
+RETURN C.TurnBatch(d.core,c,clock,capNs,step,state,extra,count) END TurnBatch;
+
+(** Stop admission and start coordinated cancellation. Keep turning until Drained. *)
+PROCEDURE Shutdown*(VAR d: Driver; VAR c: A.Context; now: INTEGER): INTEGER;
+RETURN C.Shutdown(d.core,c,now) END Shutdown;
+
+(** Release only after task, source, child and result obligations have drained. *)
+PROCEDURE Close*(VAR d: Driver; VAR c: A.Context; now: INTEGER): INTEGER;
+RETURN C.Close(d.core,c,now,NIL) END Close;
+END AsyncIO.WatchDriver.

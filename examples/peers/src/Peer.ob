@@ -1,0 +1,181 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Peer;
+(* The far end of the connections: a separate process with its own AsyncIO.Net
+   poller. A frame is a four-byte big-endian length and that many payload bytes.
+   The first payload byte asks for a behaviour. The reply is the same frame with
+   every payload byte complemented, so it shows exactly which bytes arrived.
+
+   A control connection tells it when to act, so nobody has to sleep. It also ends
+   the process if the other end disappears. *)
+IMPORT A := Async, T := AsyncIO.Net, TCP := Net.TCP, IP := Net.IP, IO, C := IO.Console, Binary, Bytes, Time;
+
+CONST
+  Echo* = 1;                      (* reply and wait for another request *)
+  Stall* = 2;                     (* reply only up to Half *)
+  Bye* = 3;                       (* reply, then close the connection *)
+  Release* = 82; Quit* = 81;      (* control: "R" sends Extra stalled bytes, "Q" ends *)
+  Head* = 4; Body* = 200000; Frame* = Head+Body;
+  Half* = Head+Body DIV 2; Extra* = 1000;
+  Report* = 12;                   (* connections, frames and request bytes seen *)
+  Links = 12;                     (* two rounds of six connections *)
+  Free = 0; Reading = 1; Writing = 2; Held = 3;
+TYPE
+  Link = RECORD
+    stream: TCP.Stream; state,op,watch,done,limit: INTEGER;
+    data: ARRAY Frame OF BYTE
+  END;
+VAR
+  rt: A.Runtime; poll: T.Poller; listener: TCP.Listener; control: TCP.Stream;
+  links: ARRAY Links OF Link;
+  held,accepting,commands,connections,frames,bytes: INTEGER; releasing: BOOLEAN;
+
+PROCEDURE Collect(id: INTEGER);
+VAR r: A.Result;
+BEGIN ASSERT(A.Take(rt,id,r) = A.Ok) END Collect;
+
+PROCEDURE Arm(VAR x: Link; state,kind: INTEGER);
+BEGIN x.state := state; ASSERT(T.ArmStream(poll,rt,x.stream,kind,x.watch) = T.Ok) END Arm;
+
+PROCEDURE Drop(VAR x: Link);
+BEGIN ASSERT(TCP.Close(x.stream) = IO.Ok); x.state := Free END Drop;
+
+PROCEDURE Say(code: INTEGER);
+VAR out: ARRAY 1 OF BYTE; n: INTEGER;
+BEGIN
+  out[0] := code;
+  ASSERT((TCP.WriteSome(control,out,0,1,n) = IO.Ok) & (n = 1))
+END Say;
+
+PROCEDURE Answer(VAR x: Link);
+VAR i,pos,length: INTEGER;
+BEGIN
+  ASSERT(Binary.ReadU32BE(x.data,pos,length) & (length = Body));
+  x.op := x.data[Head]; INC(frames);
+  FOR i := Head TO Frame-1 DO x.data[i] := 255-x.data[i] END;
+  x.done := 0; IF x.op = Stall THEN x.limit := Half ELSE x.limit := Frame END;
+  Arm(x,Writing,T.Write)
+END Answer;
+
+PROCEDURE Receive(VAR x: Link; e: T.Event);
+VAR n,rc: INTEGER; none: ARRAY 1 OF BYTE;
+BEGIN
+  (* A held link expects nothing more. Whatever comes goes into the tally. *)
+  IF x.state = Held THEN rc := T.ReadSome(poll,rt,e,none,0,1,n)
+  ELSE rc := T.ReadSome(poll,rt,e,x.data,x.done,Frame-x.done,n) END;
+  IF rc # T.Again THEN
+    Collect(x.watch);
+    INC(bytes,n);
+    IF rc # T.Ok THEN Drop(x)
+    ELSIF x.state = Held THEN Arm(x,Held,T.Read)
+    ELSE
+      INC(x.done,n);
+      IF x.done = Frame THEN Answer(x) ELSE Arm(x,Reading,T.Read) END
+    END
+  END
+END Receive;
+
+PROCEDURE Send(VAR x: Link; index: INTEGER; e: T.Event);
+VAR n,rc: INTEGER;
+BEGIN
+  rc := T.WriteSome(poll,rt,e,x.data,x.done,x.limit-x.done,n);
+  IF rc # T.Again THEN
+    Collect(x.watch);
+    IF rc # T.Ok THEN Drop(x)
+    ELSE
+      INC(x.done,n);
+      IF x.done < x.limit THEN Arm(x,Writing,T.Write)
+      ELSIF x.op = Bye THEN Drop(x)
+      ELSIF x.op = Stall THEN
+        Arm(x,Held,T.Read); held := index;
+        IF releasing THEN releasing := FALSE; Say(Release) END
+      ELSE x.done := 0; Arm(x,Reading,T.Read) END
+    END
+  END
+END Send;
+
+PROCEDURE Stop(id: INTEGER);
+BEGIN ASSERT(T.Cancel(poll,rt,id) = T.Ok); Collect(id) END Stop;
+
+PROCEDURE Greet(e: T.Event);
+VAR i: INTEGER;
+BEGIN
+  WHILE links[i].state # Free DO INC(i) END;
+  ASSERT(T.AcceptStream(poll,rt,e,links[i].stream) = T.Ok); Collect(accepting);
+  INC(connections); links[i].done := 0; Arm(links[i],Reading,T.Read);
+  ASSERT(T.ArmListener(poll,rt,listener,accepting) = T.Ok)
+END Greet;
+
+(* Returns TRUE when told to quit. A lost control connection is an error. *)
+PROCEDURE Obey(e: T.Event): BOOLEAN;
+VAR in: ARRAY 1 OF BYTE; n,rc: INTEGER;
+BEGIN
+  rc := T.ReadSome(poll,rt,e,in,0,1,n);
+  IF rc # T.Again THEN
+    ASSERT(rc = T.Ok); Collect(commands);
+    IF in[0] = Release THEN
+      ASSERT(links[held].state = Held); Stop(links[held].watch); releasing := TRUE;
+      INC(links[held].limit,Extra); Arm(links[held],Writing,T.Write)
+    END;
+    IF in[0] # Quit THEN ASSERT(T.ArmStream(poll,rt,control,T.Read,commands) = T.Ok) END
+  END
+RETURN (rc = T.Ok) & (in[0] = Quit) END Obey;
+
+PROCEDURE Serve();
+VAR e: T.Event; id,i,rc: INTEGER; quit: BOOLEAN;
+BEGIN
+  REPEAT
+    rc := T.Wait(poll,Time.MaxWaitMillis,e);
+    IF rc = T.Ok THEN
+      id := T.Future(e);
+      IF id = accepting THEN Greet(e)
+      ELSIF id = commands THEN quit := Obey(e)
+      ELSE
+        i := 0; WHILE (links[i].state = Free) OR (links[i].watch # id) DO INC(i) END;
+        IF links[i].state = Writing THEN Send(links[i],i,e) ELSE Receive(links[i],e) END
+      END
+    ELSE ASSERT(rc = T.Again) END
+  UNTIL quit
+END Serve;
+
+PROCEDURE Connect(address: STRING);
+VAR remote,local: IP.Endpoint; e: T.Event; id,rc,port,pos: INTEGER; out: ARRAY Head OF BYTE;
+BEGIN
+  ASSERT(IP.ParseEndpoint(address,remote)); ASSERT(IP.ParseEndpoint("127.0.0.1:0",local));
+  ASSERT(TCP.Listen(listener,local,Links) = IO.Ok); ASSERT(TCP.Port(listener,port) = IO.Ok);
+  rc := TCP.Connect(control,remote);
+  IF rc = IO.WouldBlock THEN
+    ASSERT(T.ArmStream(poll,rt,control,T.Connecting,id) = T.Ok);
+    REPEAT
+      REPEAT rc := T.Wait(poll,Time.MaxWaitMillis,e) UNTIL rc # T.Again;
+      ASSERT(rc = T.Ok); rc := T.Finish(poll,rt,e)
+    UNTIL rc # T.Again;
+    Collect(id)
+  END;
+  ASSERT(rc = IO.Ok);
+  ASSERT(Binary.WriteU32BE(out,pos,port));
+  ASSERT((TCP.WriteSome(control,out,0,Head,pos) = IO.Ok) & (pos = Head))
+END Connect;
+
+(** Serve the parent at address until it says Quit, then print what was received. *)
+PROCEDURE Run*(address: STRING): INTEGER;
+VAR i,pos,sent: INTEGER; out: ARRAY Report OF BYTE; part: Bytes.Range;
+BEGIN
+  ASSERT(A.Open(rt,A.MaxCapacity) = A.Ok); ASSERT(T.Open(poll) = T.Ok);
+  Connect(address);
+  ASSERT(T.ArmListener(poll,rt,listener,accepting) = T.Ok);
+  ASSERT(T.ArmStream(poll,rt,control,T.Read,commands) = T.Ok);
+  Serve();
+  FOR i := 0 TO Links-1 DO
+    IF links[i].state # Free THEN Stop(links[i].watch); Drop(links[i]) END
+  END;
+  Stop(accepting);
+  ASSERT((T.Pending(poll) = 0) & (A.Active(rt) = 0));
+  ASSERT((T.Close(poll) = T.Ok) & (A.Shutdown(rt) = A.Ok));
+  ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  ASSERT(Binary.WriteU32BE(out,pos,connections) & Binary.WriteU32BE(out,pos,frames) &
+         Binary.WriteU32BE(out,pos,bytes) & Bytes.Prefix(out,pos,part));
+  ASSERT(C.WriteAllRange(C.Stdout,out,part,sent) = IO.Ok);
+  Say(Quit); ASSERT(TCP.Close(control) = IO.Ok)
+RETURN 0 END Run;
+END Peer.

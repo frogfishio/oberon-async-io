@@ -1,0 +1,13 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT N := AsyncIO.Net, IO, C := IO.Console;
+VAR poller: N.Poller;
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(N.Open(poller) = N.Ok);
+  ASSERT(N.Pending(poller) = 0);
+  ASSERT(N.Close(poller) = N.Ok);
+  ASSERT(C.PrintLine("poller closed") = IO.Ok)
+RETURN 0 END main;
+END Main.

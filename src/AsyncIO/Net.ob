@@ -1,5 +1,7 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE AsyncIO.Net;
-IMPORT A := Async, N := Host.Net, E := Host.Events, IO, S := Net.Status;
+IMPORT A := Async, N := Host.Net, E := Host.Events, TCP := Net.TCP, K := AsyncIO.Sockets, IO, S := Net.Status;
 
 CONST
   Ok* = IO.Ok; End* = IO.End; Again* = IO.WouldBlock; Closed* = IO.Closed;
@@ -9,17 +11,22 @@ CONST
   Read* = 1; Write* = 2; Connecting* = 3; Accepting* = 4;
 
 TYPE
-  Watch = RECORD id, kind, owner: INTEGER; socket: N.Handle END;
+  Watch = RECORD id, kind, owner: INTEGER; socket: K.Socket; draining: BOOLEAN END;
+  (** Readiness set and its registered futures. Keep in place while open.
+      The set is visible to adapters. The poller remains its only owner. *)
   Poller* = RECORD
-    set: E.Handle; active: BOOLEAN; count: INTEGER;
+    set*: E.Handle; active: BOOLEAN; count: INTEGER;
     watches: ARRAY A.MaxCapacity OF Watch
   END;
+  (** A copied readiness notification. *)
   Event* = RECORD key, flags: INTEGER END;
 
 (* Socket options are synchronous and leave existing watches intact. *)
+(** Set the TCP no-delay option on a connected stream. *)
 PROCEDURE SetNoDelay*(VAR stream: N.Handle; enabled: BOOLEAN): INTEGER;
 BEGIN RETURN S.FromHost(N.SetNoDelay(stream, enabled)) END SetNoDelay;
 
+(** Open a readiness poller. *)
 PROCEDURE Open*(VAR p: Poller): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -29,10 +36,12 @@ BEGIN
 RETURN status
 END Open;
 
+(** Return the number of registered watches. *)
 PROCEDURE Pending*(VAR p: Poller): INTEGER;
 RETURN p.count
 END Pending;
 
+(** Close an idle poller. *)
 PROCEDURE Close*(VAR p: Poller): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -43,8 +52,8 @@ BEGIN
 RETURN status
 END Close;
 
-PROCEDURE Arm*(VAR p: Poller; VAR rt: A.Runtime; VAR socket: N.Handle;
-               kind: INTEGER; VAR future: INTEGER): INTEGER;
+PROCEDURE Register(VAR p: Poller; VAR rt: A.Runtime; VAR socket: K.Socket;
+                   kind: INTEGER; VAR future: INTEGER): INTEGER;
 VAR status, interest, id, i: INTEGER; discarded: A.Result;
 BEGIN
   IF ~p.active THEN status := Closed
@@ -53,8 +62,8 @@ BEGIN
   ELSE
     status := A.Start(rt,id);
     IF status = A.Ok THEN
-      IF (kind = Read) OR (kind = Accepting) THEN interest := 1 ELSE interest := 2 END;
-      status := S.FromHost(E.Add(p.set, socket, interest, id));
+      IF (kind = Read) OR (kind = Accepting) THEN interest := K.Read ELSE interest := K.Write END;
+      status := K.Join(p.set, socket, interest, id);
       IF status = Ok THEN
         WHILE p.watches[i].id # 0 DO INC(i) END;
         p.watches[i].owner := A.Identity(rt);
@@ -69,7 +78,33 @@ BEGIN
     END
   END
 RETURN status
+END Register;
+
+(** Reserve a future and register the readiness of a Host.Net handle. *)
+PROCEDURE Arm*(VAR p: Poller; VAR rt: A.Runtime; VAR socket: N.Handle;
+               kind: INTEGER; VAR future: INTEGER): INTEGER;
+VAR s: K.Socket;
+BEGIN K.OfHandle(socket,s)
+RETURN Register(p,rt,s,kind,future)
 END Arm;
+
+(** Arm a Net.TCP stream for Read, Write or Connecting. *)
+PROCEDURE ArmStream*(VAR p: Poller; VAR rt: A.Runtime; VAR stream: TCP.Stream;
+                     kind: INTEGER; VAR future: INTEGER): INTEGER;
+VAR s: K.Socket; status: INTEGER;
+BEGIN
+  IF kind = Accepting THEN status := Invalid
+  ELSE K.OfStream(stream,s); status := Register(p,rt,s,kind,future) END
+RETURN status
+END ArmStream;
+
+(** Arm a Net.TCP listener for Accepting. *)
+PROCEDURE ArmListener*(VAR p: Poller; VAR rt: A.Runtime; VAR listener: TCP.Listener;
+                       VAR future: INTEGER): INTEGER;
+VAR s: K.Socket;
+BEGIN K.OfListener(listener,s)
+RETURN Register(p,rt,s,Accepting,future)
+END ArmListener;
 
 PROCEDURE Find(VAR p: Poller; id: INTEGER): INTEGER;
 VAR i: INTEGER;
@@ -79,15 +114,31 @@ BEGIN
 RETURN i
 END Find;
 
+(* Free the slot only on proof that the registration is gone. Until then
+   the slot, its socket and the count stay, and every later attempt retries. *)
+PROCEDURE Detach(VAR p: Poller; i: INTEGER): INTEGER;
+VAR status: INTEGER; blank: Watch;
+BEGIN
+  status := K.Leave(p.set,p.watches[i].socket);
+  IF K.Gone(status) THEN p.watches[i] := blank; DEC(p.count); status := Ok
+  ELSE p.watches[i].draining := TRUE END
+RETURN status
+END Detach;
+
+(** Wait for a readiness event with a bounded timeout. A notice for a
+    registration whose removal failed retries that removal instead. *)
 PROCEDURE Wait*(VAR p: Poller; timeoutMillis: INTEGER; VAR event: Event): INTEGER;
-VAR status, key, flags: INTEGER;
+VAR status, key, flags, i: INTEGER;
 BEGIN
   IF ~p.active THEN status := Closed
   ELSIF p.count = 0 THEN status := Again
   ELSE
     status := S.FromHost(E.Wait(p.set,timeoutMillis,key,flags));
     IF status = Ok THEN
-      IF Find(p,key) < 0 THEN status := Stale
+      i := Find(p,key);
+      IF i < 0 THEN status := Stale
+      ELSIF p.watches[i].draining THEN
+        IF Detach(p,i) = Ok THEN status := Again ELSE status := Cleanup END
       ELSE event.key := key; event.flags := flags
       END
     END
@@ -95,23 +146,20 @@ BEGIN
 RETURN status
 END Wait;
 
+(** Return the event future identity. *)
 PROCEDURE Future*(event: Event): INTEGER; RETURN event.key END Future;
+(** Return the host readiness flags. *)
 PROCEDURE Flags*(event: Event): INTEGER; RETURN event.flags END Flags;
 
-PROCEDURE Detach(VAR p: Poller; i: INTEGER): INTEGER;
-VAR status: INTEGER;
-BEGIN
-  status := S.FromHost(E.Remove(p.set,p.watches[i].socket));
-  p.watches[i].id := 0; DEC(p.count)
-RETURN status
-END Detach;
-
+(** Cancel the pending operation, or retry a removal that failed earlier. On
+    Cleanup the registration is still held and the same call may be repeated. *)
 PROCEDURE Cancel*(VAR p: Poller; VAR rt: A.Runtime; id: INTEGER): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
   i := Find(p,id); status := Stale;
   IF (i >= 0) & (p.watches[i].owner = A.Identity(rt)) THEN
-    IF A.Status(rt,id) = A.Pending THEN
+    IF p.watches[i].draining THEN status := Ok
+    ELSIF A.Status(rt,id) = A.Pending THEN
       IF A.Cancel(rt,id) = A.Ok THEN status := Ok ELSE status := Delivery END
     END;
     IF Detach(p,i) # Ok THEN status := Cleanup END
@@ -124,7 +172,7 @@ VAR i: INTEGER;
 BEGIN
   i := Find(p,event.key);
   IF (i >= 0) & ((p.watches[i].owner # A.Identity(rt)) OR
-      (p.watches[i].kind # kind) OR (A.Status(rt,event.key) # A.Pending)) THEN i := -1 END
+      p.watches[i].draining OR (p.watches[i].kind # kind) OR (A.Status(rt,event.key) # A.Pending)) THEN i := -1 END
 RETURN i
 END Match;
 
@@ -145,6 +193,7 @@ BEGIN
 RETURN status
 END Publish;
 
+(** Attempt one nonblocking read and settle on a definitive result. *)
 PROCEDURE ReadSome*(VAR p: Poller; VAR rt: A.Runtime; event: Event;
                     VAR dst: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
 VAR i, status: INTEGER;
@@ -153,13 +202,13 @@ BEGIN
   IF i < 0 THEN status := Stale
   ELSIF (count <= 0) OR (start < 0) OR (start > LEN(dst)) OR (count > LEN(dst)-start) THEN status := Invalid
   ELSE
-    status := N.ReadSome(p.watches[i].socket,dst,start,count,n);
-    status := S.Transfer(status, count, TRUE, n);
+    status := K.ReadSome(p.watches[i].socket,WINDOW(dst,start,count),n);
     status := Publish(p,rt,i,status,n)
   END
 RETURN status
 END ReadSome;
 
+(** Attempt one nonblocking write and settle on a definitive result. *)
 PROCEDURE WriteSome*(VAR p: Poller; VAR rt: A.Runtime; event: Event;
                      src: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
 VAR i, status: INTEGER;
@@ -168,33 +217,49 @@ BEGIN
   IF i < 0 THEN status := Stale
   ELSIF (count <= 0) OR (start < 0) OR (start > LEN(src)) OR (count > LEN(src)-start) THEN status := Invalid
   ELSE
-    status := N.WriteSome(p.watches[i].socket,src,start,count,n);
-    status := S.Transfer(status, count, FALSE, n);
+    status := K.WriteSome(p.watches[i].socket,WINDOW(src,start,count),n);
     status := Publish(p,rt,i,status,n)
   END
 RETURN status
 END WriteSome;
 
+(** Finish a pending connection. *)
 PROCEDURE Finish*(VAR p: Poller; VAR rt: A.Runtime; event: Event): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
   i := Match(p,rt,event,Connecting);
   IF i < 0 THEN status := Stale
   ELSE
-    status := S.FromHost(N.Finish(p.watches[i].socket));
+    status := K.Finish(p.watches[i].socket);
     status := Publish(p,rt,i,status,0)
   END
 RETURN status
 END Finish;
 
+(** Accept a ready connection into a Net.TCP stream. On Ok, Cleanup and Delivery
+    the caller owns the stream. Invalid keeps a Host.Net listener armed. *)
+PROCEDURE AcceptStream*(VAR p: Poller; VAR rt: A.Runtime; event: Event; VAR stream: TCP.Stream): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Match(p,rt,event,Accepting);
+  IF i < 0 THEN status := Stale
+  ELSE
+    status := K.AcceptStream(p.watches[i].socket,stream);
+    IF status # Invalid THEN status := Publish(p,rt,i,status,0) END
+  END
+RETURN status
+END AcceptStream;
+
+(** Accept a ready connection. On Ok, Cleanup and Delivery the caller owns the
+    stream. Invalid keeps a Net.TCP listener armed. *)
 PROCEDURE Accept*(VAR p: Poller; VAR rt: A.Runtime; event: Event; VAR stream: N.Handle): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
   i := Match(p,rt,event,Accepting);
   IF i < 0 THEN status := Stale
   ELSE
-    status := S.FromHost(N.Accept(stream,p.watches[i].socket));
-    status := Publish(p,rt,i,status,0)
+    status := K.Accept(p.watches[i].socket,stream);
+    IF status # Invalid THEN status := Publish(p,rt,i,status,0) END
   END
 RETURN status
 END Accept;

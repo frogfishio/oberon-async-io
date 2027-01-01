@@ -1,0 +1,1119 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE AsyncIO.Dispatch;
+IMPORT A := Async.Structured, T := AsyncIO.Watches, K := AsyncIO.Sockets,
+       E := Host.Events, N := Host.Net, TCP := Net.TCP, S := Net.Status, IO, Time;
+
+CONST
+  Ok* = A.Ok; Pending* = A.Pending; Busy* = A.Busy; Stale* = A.Stale;
+  Full* = A.Full; Invalid* = A.Invalid; Closed* = A.Closed; Exhausted* = A.Exhausted;
+  Failed* = A.Failed; NoSpace* = A.NoSpace;
+  Ready* = 20; Drained* = 21; Stranded* = 22; NoMemory* = 23; TooLarge* = 24;
+  Stop* = 1; VisitSource* = 2; Readiness* = 3;
+  (* Directory branching and page width. LIMITS.md#directory *)
+  Width = 128;
+  (* Signed integer boundary. LIMITS.md#integer *)
+  Last = 9223372036854775807;
+TYPE
+  (** Positive bounds on registered sources, Async work, worker visits and bytes per transfer. *)
+  Config* = RECORD sources*, maintenance*, visits*, bytes*: INTEGER END;
+  (** Identity of one source admission. Copies expire together. *)
+  Source* = RECORD id,slot: INTEGER END;
+  (** A borrowed socket on one source, independent of its operation scopes. *)
+  Connection* = RECORD id,slot: INTEGER END;
+  (** One stable watch identity across changes of readiness interest. *)
+  Watch* = RECORD id,slot: INTEGER END;
+  (** A completed watch and its source label. *)
+  Completion* = RECORD source*: Source; watch*: Watch; label*: INTEGER END;
+  (** One requested watch renewal and its resulting status and report. *)
+  Renewal* = RECORD
+    connection*: Connection; scope*: A.Scope; deadline*: INTEGER;
+    watch*: Watch; status*: INTEGER; event*: A.Event; report*: T.Report
+  END;
+  (** Progress after the turn. label and cookie are valid only on Ready. *)
+  State* = RECORD
+    source*: Source;
+    immediate*, draining*, running*: BOOLEAN;
+    connections*, registered*, adds*, changes*, removes*, reused*: INTEGER;
+    nextDeadline*, armed*, tasks*, scopes*, operations*, watches*, children*, pipes*, retained*,
+    workerBytes*, reaped*, polls*, sleeps*, sockets*, workers*, stale*, waitMillis*,
+    visits*, probes*, lastVisited*, sources*, label*, cookie*: INTEGER
+  END;
+  (* Process state stays in the adapter. Only its readiness projection is indexed. *)
+  (** Worker deadline and immediate-work summary. *)
+  Projection* = RECORD deadline*: INTEGER; immediate*: BOOLEAN END;
+  (** Worker routing identity and scheduling summary. *)
+  Provider* = RECORD summary*: Projection; jobRoute*,jobId*: INTEGER END;
+  (** Pointer to an attached worker provider. *)
+  Attachment* = POINTER TO Provider;
+  (** Worker provider parallelism. *)
+  Settings* = RECORD parallelism*: INTEGER END;
+  (** Construct an optional worker attachment. *)
+  Create* = PROCEDURE(VAR cfg: Settings; VAR p: Attachment): INTEGER;
+  (** Release an idle worker attachment. *)
+  Dispose* = PROCEDURE(p: Attachment; now: INTEGER);
+  (** Internal pointer to a registered source node. *)
+  Link* = POINTER TO Node;
+  (** Internal source node and its socket, watch and provider state. *)
+  Node* = RECORD (A.Endpoint)
+    id,height,size: INTEGER;
+    even,odd,left,right,parent,before,after: Link;
+    label,slot*,lastKey,visited,watchRoute,due: INTEGER;
+    posted*,queued,urgent,completion: BOOLEAN; jobs*: Attachment;
+    connection,hostKey,interest: INTEGER; socket: K.Socket;
+    watch: T.Watch; watchId,cookie,notice,reason,outcome: INTEGER; removing: BOOLEAN
+  END;
+  RoutePage = POINTER TO Routes;
+  Routes = RECORD used: INTEGER; entries: ARRAY Width OF Link END;
+  Directory = POINTER TO Table;
+  Table = RECORD
+    used: INTEGER;
+    pages: ARRAY Width OF RoutePage;
+    more: ARRAY Width OF Directory
+  END;
+  (** One wait owner. Never copy a live driver. *)
+  Driver* = RECORD
+    binding*: A.Binding; set*: E.Handle; config*: Config; root,work,head,tail,labels: Link; watermark: INTEGER;
+    connections,registered,adds,changes,removes,reused: INTEGER;
+    children*,pipes*,bytes*,watches,reaped*: INTEGER;
+    count,now*,polls,sleeps,sockets,workers*,stale*: INTEGER;
+    (* One-entry index for the most recent Ready delivery. Owned by this
+       driver, cleared before removal or further dispatch. Never a handle. *)
+    delivered: Link; routes: Directory;
+    (* Local completion hints for the first chunk only. Larger batches and
+       reordered inputs use the slot directory. Invalidate before any drop. *)
+    (* Local cache width. LIMITS.md#batch *)
+    recent: ARRAY 8 OF Link; cached: INTEGER;
+    open,simulated,closing*,preferTask: BOOLEAN
+  END;
+  (** Callback used to advance an attached provider. *)
+  Service* = PROCEDURE(VAR d: Driver; VAR c: A.Context; x: Link; action,key,now: INTEGER);
+VAR serial: INTEGER;
+
+(** Check that the driver is open and attached to this context. *)
+PROCEDURE Owner*(VAR d: Driver; VAR c: A.Context): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~d.open THEN rc := Closed ELSIF ~A.Attached(c,d.binding) THEN rc := Stale END
+RETURN rc END Owner;
+
+PROCEDURE Start(VAR d: Driver; VAR c: A.Context; config: Config; simulated: BOOLEAN): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF d.open THEN rc := Busy
+  ELSIF (config.sources < 1) OR (config.maintenance < 1) OR
+        (config.visits < 1) OR (config.bytes < 1) THEN rc := Invalid
+  ELSE
+    rc := A.Attach(c,d.binding);
+    IF rc = Ok THEN
+      IF ~simulated & (E.Create(d.set) # 0) THEN
+        ASSERT(A.Unbind(c,d.binding) = Ok); rc := Failed
+      ELSE d.open := TRUE; d.simulated := simulated; d.config := config END
+    END
+  END
+RETURN rc END Start;
+
+(** Claim a context and create its only wait set. *)
+PROCEDURE Open*(VAR d: Driver; VAR c: A.Context; config: Config): INTEGER;
+RETURN Start(d,c,config,FALSE) END Open;
+
+(** Run the same scheduler without OS endpoints or a blocking wait. *)
+PROCEDURE OpenSimulated*(VAR d: Driver; VAR c: A.Context; config: Config): INTEGER;
+RETURN Start(d,c,config,TRUE) END OpenSimulated;
+
+(* Digit search on the full signed label. Distinct labels differ within
+   one INTEGER width, including negative labels and ordered insertions. *)
+(** Find a source by label, or return NIL. *)
+PROCEDURE Find*(VAR d: Driver; label: INTEGER): Link;
+VAR x: Link; bits: INTEGER;
+BEGIN
+  x := d.delivered;
+  IF (x = NIL) OR (x.label # label) THEN
+    x := d.labels; bits := label;
+    WHILE (x # NIL) & (x.label # label) DO
+      IF bits MOD 2 = 0 THEN x := x.even ELSE x := x.odd END;
+      bits := bits DIV 2
+    END
+  END
+RETURN x END Find;
+
+PROCEDURE Earlier(a,b: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := a; IF (a = A.Never) OR ((b # A.Never) & (b < a)) THEN n := b END
+RETURN n END Earlier;
+
+PROCEDURE Summarize(x: Link);
+VAR due: INTEGER; urgent: BOOLEAN;
+BEGIN
+    due := A.Never; urgent := x.removing;
+    IF x.jobs # NIL THEN
+      due := x.jobs.summary.deadline; urgent := urgent OR x.jobs.summary.immediate
+    END;
+    IF x.left # NIL THEN
+      due := Earlier(due,x.left.due); urgent := urgent OR x.left.urgent
+    END;
+    IF x.right # NIL THEN
+      due := Earlier(due,x.right.due); urgent := urgent OR x.right.urgent
+    END;
+    x.due := due; x.urgent := urgent
+END Summarize;
+
+(** Refresh scheduling summaries from this node to the root. *)
+PROCEDURE Update*(x: Link);
+VAR due: INTEGER; urgent: BOOLEAN;
+BEGIN
+  WHILE x # NIL DO
+    due := x.due; urgent := x.urgent; Summarize(x);
+    IF (due = x.due) & (urgent = x.urgent) THEN x := NIL ELSE x := x.parent END
+  END
+END Update;
+
+(* A slot selects a page and offset, never authority. The first Width
+   pages are directly indexed. Higher groups consume one base-Width digit
+   per level, bounded by INTEGER width regardless of the source budget. *)
+PROCEDURE Lookup(VAR d: Driver; i: INTEGER): Link;
+VAR r: Directory; p: RoutePage; group,n: INTEGER; x: Link;
+BEGIN
+  IF (i > 0) & (i <= d.config.sources) THEN
+    n := (i-1) DIV Width; group := n DIV Width; r := d.routes;
+    WHILE (group > 0) & (r # NIL) DO
+      r := r.more[group MOD Width]; group := group DIV Width
+    END;
+    IF r # NIL THEN
+      p := r.pages[n MOD Width];
+      IF p # NIL THEN x := p.entries[(i-1) MOD Width] END
+    END
+  END
+RETURN x END Lookup;
+
+(* Count reservations along the path. An allocation refusal unwinds
+   only empty directories. Removal never allocates. *)
+PROCEDURE RouteSlot(VAR r: Directory; group,page,offset: INTEGER; x: Link; add: BOOLEAN): INTEGER;
+VAR child: Directory; p: RoutePage; rc,k: INTEGER;
+BEGIN
+  IF add & (r = NIL) THEN NEW(r) END;
+  IF r = NIL THEN rc := NoMemory
+  ELSE
+    IF group > 0 THEN
+      k := group MOD Width; child := r.more[k];
+      rc := RouteSlot(child,group DIV Width,page,offset,x,add);
+      r.more[k] := child
+    ELSE
+      p := r.pages[page];
+      IF add THEN
+        IF p = NIL THEN NEW(p) END;
+        IF p = NIL THEN rc := NoMemory
+        ELSE
+          ASSERT(p.entries[offset] = NIL); p.entries[offset] := x; INC(p.used)
+        END
+      ELSE
+        ASSERT((p # NIL) & (p.entries[offset] = x));
+        p.entries[offset] := NIL; DEC(p.used);
+        IF p.used = 0 THEN FREE(p); p := NIL END
+      END;
+      r.pages[page] := p
+    END;
+    IF rc = Ok THEN
+      IF add THEN INC(r.used) ELSE DEC(r.used) END
+    END;
+    IF r.used = 0 THEN FREE(r); r := NIL END
+  END
+RETURN rc END RouteSlot;
+
+PROCEDURE Unroute(VAR d: Driver; x: Link);
+VAR n: INTEGER;
+BEGIN
+  n := x.slot-1;
+  ASSERT(RouteSlot(d.routes,n DIV Width DIV Width,n DIV Width MOD Width,n MOD Width,x,FALSE) = Ok)
+END Unroute;
+
+(** Look up a registered source by its slot. *)
+PROCEDURE Slot*(VAR d: Driver; i: INTEGER): Link;
+VAR x: Link;
+BEGIN
+  (* Matching the slot only locates a node. Callers still validate the
+     source, connection, watch or job identity and any notice cookie. *)
+  x := d.delivered;
+  IF (x = NIL) OR (x.slot # i) THEN
+    x := Lookup(d,i)
+  END
+RETURN x END Slot;
+
+PROCEDURE Height(x: Link): INTEGER;
+VAR h: INTEGER;
+BEGIN IF x # NIL THEN h := x.height END
+RETURN h END Height;
+
+PROCEDURE Fix(x: Link);
+VAR h: INTEGER;
+BEGIN
+  h := Height(x.left);
+  IF Height(x.right) > h THEN h := Height(x.right) END;
+  x.height := h+1; x.size := 1;
+  IF x.left # NIL THEN INC(x.size,x.left.size) END;
+  IF x.right # NIL THEN INC(x.size,x.right.size) END;
+  Summarize(x)
+END Fix;
+
+PROCEDURE Replace(VAR d: Driver; x,y: Link);
+BEGIN
+  IF x.parent = NIL THEN d.root := y
+  ELSIF x.parent.left = x THEN x.parent.left := y ELSE x.parent.right := y END;
+  IF y # NIL THEN y.parent := x.parent END
+END Replace;
+
+PROCEDURE Rotate(VAR d: Driver; x: Link; left: BOOLEAN);
+VAR y: Link;
+BEGIN
+  IF left THEN y := x.right; x.right := y.left ELSE y := x.left; x.left := y.right END;
+  Replace(d,x,y);
+  IF left THEN
+    IF x.right # NIL THEN x.right.parent := x END;
+    y.left := x
+  ELSE
+    IF x.left # NIL THEN x.left.parent := x END;
+    y.right := x
+  END;
+  x.parent := y; Fix(x); Fix(y)
+END Rotate;
+
+PROCEDURE Balance(VAR d: Driver; x: Link);
+VAR p: Link; delta: INTEGER;
+BEGIN
+  WHILE x # NIL DO
+    p := x.parent; delta := Height(x.left)-Height(x.right);
+    IF delta > 1 THEN
+      IF Height(x.left.right) > Height(x.left.left) THEN Rotate(d,x.left,TRUE) END;
+      Rotate(d,x,FALSE)
+    ELSIF delta < -1 THEN
+      IF Height(x.right.left) > Height(x.right.right) THEN Rotate(d,x.right,FALSE) END;
+      Rotate(d,x,TRUE)
+    ELSE Fix(x) END;
+    x := p
+  END
+END Balance;
+
+(* The AVL subtree sizes locate the lowest free slot. Reserve its
+   route before provider creation or publication in the live indexes. *)
+PROCEDURE Prepare(VAR d: Driver; x: Link): INTEGER;
+VAR p,y: Link; i,n: INTEGER;
+BEGIN
+  p := NIL; y := d.root; i := 1;
+  WHILE y # NIL DO
+    p := y; n := 0;
+    IF y.left # NIL THEN n := y.left.size END;
+    IF n < y.slot-i THEN y := y.left ELSE i := y.slot+1; y := y.right END
+  END;
+  x.slot := i; x.parent := p;
+  n := i-1
+RETURN RouteSlot(d.routes,n DIV Width DIV Width,n DIV Width MOD Width,n MOD Width,x,TRUE) END Prepare;
+
+PROCEDURE Index(VAR d: Driver; x: Link);
+VAR p: Link; bits,i: INTEGER; done: BOOLEAN;
+BEGIN
+  INC(d.count);
+  IF d.labels = NIL THEN d.labels := x
+  ELSE
+    p := d.labels; bits := x.label;
+    REPEAT
+      IF bits MOD 2 = 0 THEN
+        IF p.even = NIL THEN p.even := x; done := TRUE ELSE p := p.even END
+      ELSE
+        IF p.odd = NIL THEN p.odd := x; done := TRUE ELSE p := p.odd END
+      END;
+      bits := bits DIV 2
+    UNTIL done
+  END;
+  p := x.parent; i := x.slot;
+  IF p = NIL THEN d.root := x
+  ELSIF i < p.slot THEN p.left := x ELSE p.right := x END;
+  IF i <= Last-d.watermark THEN x.lastKey := d.watermark+i END;
+  Balance(d,x)
+END Index;
+
+(* Any descendant leaf shares the prefix at the removed label's depth. *)
+PROCEDURE Unlabel(VAR d: Driver; x: Link);
+VAR p,y,z,prev: Link; bits: INTEGER;
+BEGIN
+  bits := x.label; y := d.labels;
+  WHILE y # x DO
+    p := y;
+    IF bits MOD 2 = 0 THEN y := y.even ELSE y := y.odd END;
+    bits := bits DIV 2
+  END;
+  WHILE (y.even # NIL) OR (y.odd # NIL) DO
+    prev := y; IF y.even # NIL THEN y := y.even ELSE y := y.odd END
+  END;
+  IF prev # NIL THEN
+    IF prev.even = y THEN prev.even := NIL ELSE prev.odd := NIL END;
+    z := y; z.even := x.even; z.odd := x.odd
+  END;
+  IF p = NIL THEN d.labels := z ELSIF p.even = x THEN p.even := z ELSE p.odd := z END
+END Unlabel;
+
+PROCEDURE Unindex(VAR d: Driver; x: Link);
+VAR p,y: Link;
+BEGIN
+  d.cached := 0;
+  IF d.delivered = x THEN d.delivered := NIL END;
+  Unroute(d,x); Unlabel(d,x);
+  IF d.work = x THEN
+    (* Preserve the rotation boundary even when its last provider leaves. *)
+    y := x.left;
+    IF y # NIL THEN WHILE y.right # NIL DO y := y.right END
+    ELSE
+      y := x;
+      WHILE (y.parent # NIL) & (y = y.parent.left) DO y := y.parent END;
+      y := y.parent
+    END;
+    d.work := y
+  END;
+  p := x.parent;
+  IF x.left = NIL THEN Replace(d,x,x.right)
+  ELSIF x.right = NIL THEN Replace(d,x,x.left)
+  ELSE
+    y := x.right;
+    WHILE y.left # NIL DO y := y.left END;
+    IF y.parent = x THEN p := y
+    ELSE
+      p := y.parent; Replace(d,y,y.right); y.right := x.right; y.right.parent := y
+    END;
+    Replace(d,x,y); y.left := x.left; y.left.parent := y
+  END;
+  DEC(d.count); Balance(d,p)
+END Unindex;
+
+(* Intrusive FIFO. Repeated notices or posts never move an existing entry.
+   Invalidating a socket notice must preserve a simultaneous local post. *)
+(** Enqueue a source for dispatch. *)
+PROCEDURE Queue*(VAR d: Driver; x: Link);
+BEGIN
+  IF x.posted OR (x.notice # 0) THEN
+    IF ~x.queued THEN
+      x.before := d.tail;
+      IF d.tail = NIL THEN d.head := x ELSE d.tail.after := x END;
+      d.tail := x; x.queued := TRUE
+    END
+  ELSIF x.queued THEN
+    IF x.before = NIL THEN d.head := x.after ELSE x.before.after := x.after END;
+    IF x.after = NIL THEN d.tail := x.before ELSE x.after.before := x.before END;
+    x.before := NIL; x.after := NIL; x.queued := FALSE
+  END
+END Queue;
+
+PROCEDURE Eligible(x: Link; now: INTEGER): BOOLEAN;
+RETURN (x # NIL) & (x.urgent OR ((x.due # A.Never) & (x.due <= now))) END Eligible;
+
+PROCEDURE LocalWork(x: Link; now: INTEGER): BOOLEAN;
+RETURN x.removing OR ((x.jobs # NIL) & (x.jobs.summary.immediate OR
+       ((x.jobs.summary.deadline # A.Never) & (x.jobs.summary.deadline <= now)))) END LocalWork;
+
+(* Cyclic slot order survives rotations. Skip cold subtrees. *)
+PROCEDURE NextWork(VAR d: Driver; now: INTEGER; VAR probes: INTEGER): Link;
+VAR x,p,y: Link; found: BOOLEAN;
+BEGIN
+  INC(probes);
+  IF Eligible(d.root,now) THEN
+    p := d.work;
+    IF p # NIL THEN
+      INC(probes);
+      IF Eligible(p.right,now) THEN x := p.right END;
+      WHILE (x = NIL) & (p.parent # NIL) DO
+        INC(probes); y := p; p := p.parent;
+        IF y = p.left THEN
+          IF LocalWork(p,now) THEN x := p; found := TRUE
+          ELSIF Eligible(p.right,now) THEN x := p.right END
+        END
+      END
+    END;
+    IF x = NIL THEN x := d.root END;
+    WHILE ~found DO
+      INC(probes);
+      IF Eligible(x.left,now) THEN x := x.left
+      ELSIF LocalWork(x,now) THEN found := TRUE ELSE x := x.right END
+    END
+  END
+RETURN x END NextWork;
+
+(* A cookie belongs to one wait set. The residue selects a slot, the
+   full key validates its generation. Reserve all pipe keys before spawn. *)
+(** Reserve routing keys spaced by the configured source count. *)
+PROCEDURE Keys*(VAR d: Driver; x: Link; count: INTEGER): INTEGER;
+VAR key,last: INTEGER;
+BEGIN
+  IF (x.lastKey > 0) & (count-1 <= (Last-x.lastKey) DIV d.config.sources) THEN
+    key := x.lastKey; last := key+(count-1)*d.config.sources;
+    IF last > Last-d.config.sources THEN x.lastKey := 0
+    ELSE x.lastKey := last+d.config.sources END;
+    IF x.lastKey = 0 THEN d.watermark := Last
+    ELSIF x.lastKey-x.slot > d.watermark THEN d.watermark := x.lastKey-x.slot END
+  END
+RETURN key END Keys;
+
+PROCEDURE Locate(VAR d: Driver; key: INTEGER): Link;
+RETURN Lookup(d,(key-1) MOD d.config.sources+1) END Locate;
+
+(** One coalescing work slot, one socket and optionally one independent worker. *)
+PROCEDURE Register*(VAR d: Driver; VAR c: A.Context; label: INTEGER; VAR cfg: Settings; create: Create;
+                    VAR source: Source): INTEGER;
+VAR rc: INTEGER; x: Link;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    IF d.closing THEN rc := Closed
+    ELSIF (cfg.parallelism < 0) OR (cfg.parallelism > 1) OR
+          (d.simulated & (cfg.parallelism # 0)) THEN rc := Invalid
+    ELSIF Find(d,label) # NIL THEN rc := Busy
+    ELSIF d.count = d.config.sources THEN rc := Full
+    ELSIF serial = Last THEN rc := Exhausted
+    ELSE
+      NEW(x);
+      IF x = NIL THEN rc := NoMemory
+      ELSE
+        rc := Prepare(d,x);
+        IF (rc = Ok) & (cfg.parallelism = 1) THEN
+          IF create = NIL THEN rc := Invalid ELSE rc := create(cfg,x.jobs) END;
+          IF rc # Ok THEN Unroute(d,x) END
+        END;
+        IF rc # Ok THEN FREE(x)
+        ELSE
+          INC(serial); x.id := serial; x.label := label;
+          Index(d,x); source.id := x.id; source.slot := x.slot
+        END
+      END
+    END
+  END
+RETURN rc END Register;
+
+PROCEDURE Resolve(VAR d: Driver; source: Source): Link;
+VAR x: Link;
+BEGIN
+  x := Slot(d,source.slot);
+  IF (x # NIL) & (x.id # source.id) THEN x := NIL END
+RETURN x END Resolve;
+
+(** Delay-safe post. A recycled label cannot receive its predecessor's work. *)
+PROCEDURE PostSource*(VAR d: Driver; VAR c: A.Context; source: Source): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Resolve(d,source);
+    IF x = NIL THEN rc := Stale ELSIF d.closing THEN rc := Closed
+    ELSE x.completion := FALSE; x.posted := TRUE; Queue(d,x) END
+  END
+RETURN rc END PostSource;
+
+PROCEDURE Drop(x: Link; now: INTEGER; dispose: Dispose);
+BEGIN
+  IF x.jobs # NIL THEN
+    dispose(x.jobs,now)
+  END;
+  FREE(x)
+END Drop;
+
+(** Withdraw pending local work. Live and uncollected operations pin the source. *)
+PROCEDURE Retire*(VAR d: Driver; VAR c: A.Context; source: Source; dispose: Dispose): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Resolve(d,source);
+    IF x = NIL THEN rc := Stale
+    ELSIF (x.connection # 0) OR (x.watchId # 0) OR ((x.jobs # NIL) & (x.jobs.jobId # 0)) THEN rc := Busy
+    ELSE
+      x.posted := FALSE; x.notice := 0; Queue(d,x);
+      Unindex(d,x); Drop(x,d.now,dispose)
+    END
+  END
+RETURN rc END Retire;
+
+(** Make one local continuation eligible. Repeated posts coalesce. *)
+PROCEDURE Post*(VAR d: Driver; VAR c: A.Context; label: INTEGER): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Find(d,label);
+    IF d.closing THEN rc := Closed ELSIF x = NIL THEN rc := Stale ELSE x.completion := FALSE; x.posted := TRUE; Queue(d,x) END
+  END
+RETURN rc END Post;
+
+PROCEDURE Socket(VAR d: Driver; h: Watch): Link;
+VAR x: Link;
+BEGIN
+  x := Slot(d,h.slot);
+  IF (x # NIL) & ((h.id = 0) OR (x.watchId # h.id)) THEN x := NIL END
+RETURN x END Socket;
+
+(* Host keys are private to this synchronous, level-triggered wait set.
+   A logical cookie is issued for each watch even when the host key stays. *)
+PROCEDURE Connected(VAR d: Driver; h: Connection): Link;
+VAR x: Link;
+BEGIN
+  x := Slot(d,h.slot);
+  IF (x # NIL) & ((h.id = 0) OR (x.connection # h.id)) THEN x := NIL END
+RETURN x END Connected;
+
+PROCEDURE Attach(VAR d: Driver; VAR c: A.Context; source: Source;
+                 VAR socket: K.Socket; interest: INTEGER; VAR h: Connection): INTEGER;
+VAR x: Link; key,rc: INTEGER;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Resolve(d,source);
+    IF d.closing THEN rc := Closed
+    ELSIF x = NIL THEN rc := Stale
+    ELSIF d.simulated OR ~K.Accepts(socket,interest) THEN rc := Invalid
+    ELSIF (x.connection # 0) OR (x.watchId # 0) THEN rc := Busy
+    ELSIF (serial = Last) OR (x.lastKey = 0) THEN rc := Exhausted
+    ELSE
+      key := Keys(d,x,1);
+      IF K.Join(d.set,socket,interest,key) # IO.Ok THEN rc := Failed
+      ELSE
+        INC(serial); x.connection := serial; x.hostKey := key;
+        x.socket := socket; x.interest := interest; h.id := serial; h.slot := x.slot;
+        INC(d.connections); INC(d.registered); INC(d.adds)
+      END
+    END
+  END
+RETURN rc END Attach;
+
+(** Borrow until DetachSocket. No async credit or scope is held while idle. *)
+PROCEDURE AttachSocket*(VAR d: Driver; VAR c: A.Context; source: Source;
+                        VAR socket: N.Handle; interest: INTEGER; VAR h: Connection): INTEGER;
+VAR s: K.Socket;
+BEGIN K.OfHandle(socket,s)
+RETURN Attach(d,c,source,s,interest,h) END AttachSocket;
+
+(** AttachSocket for a connected or pending Net.TCP stream. *)
+PROCEDURE AttachStream*(VAR d: Driver; VAR c: A.Context; source: Source;
+                        VAR stream: TCP.Stream; interest: INTEGER; VAR h: Connection): INTEGER;
+VAR s: K.Socket;
+BEGIN K.OfStream(stream,s)
+RETURN Attach(d,c,source,s,interest,h) END AttachStream;
+
+(** AttachSocket for a Net.TCP listener, whose only interest is Read. *)
+PROCEDURE AttachListener*(VAR d: Driver; VAR c: A.Context; source: Source;
+                          VAR listener: TCP.Listener; VAR h: Connection): INTEGER;
+VAR s: K.Socket;
+BEGIN K.OfListener(listener,s)
+RETURN Attach(d,c,source,s,T.Read,h) END AttachListener;
+
+(* An idle writable or EOF-ready endpoint must not wake every wait. *)
+PROCEDURE Park(VAR d: Driver; x: Link): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF x.hostKey # 0 THEN
+    IF ~K.Gone(K.Leave(d.set,x.socket)) THEN rc := Failed
+    ELSE x.hostKey := 0; x.interest := 0; DEC(d.registered); INC(d.removes) END
+  END
+RETURN rc END Park;
+
+(** Keep the borrow intact on failed removal. The caller closes the socket. *)
+PROCEDURE DetachSocket*(VAR d: Driver; VAR c: A.Context; h: Connection): INTEGER;
+VAR rc: INTEGER; x: Link; blank: K.Socket;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Connected(d,h);
+    IF x = NIL THEN rc := Stale
+    ELSIF x.watchId # 0 THEN rc := Busy
+    ELSE
+      rc := Park(d,x);
+      IF rc = Ok THEN x.socket := blank; x.connection := 0; DEC(d.connections) END
+    END
+  END
+RETURN rc END DetachSocket;
+
+PROCEDURE PublishWatch(VAR d: Driver; x: Link; key: INTEGER; VAR h: Watch);
+BEGIN
+  INC(serial); INC(d.watches); h.id := serial; h.slot := x.slot; x.watchId := serial;
+  x.watchRoute := key; x.cookie := key; x.reason := 0; x.notice := 0
+END PublishWatch;
+
+(** Admit a fresh operation. Reuse an unchanged membership without a host call. *)
+PROCEDURE WatchOn*(VAR d: Driver; VAR c: A.Context; connection: Connection; scope: A.Scope;
+                   interest,deadline: INTEGER; VAR h: Watch; VAR event: A.Event): INTEGER;
+VAR rc,key: INTEGER; x: Link;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Connected(d,connection);
+    IF d.closing THEN rc := Closed
+    ELSIF x = NIL THEN rc := Stale
+    ELSIF x.watchId # 0 THEN rc := Busy
+    ELSIF ~K.Accepts(x.socket,interest) THEN rc := Invalid
+    ELSIF (serial = Last) OR (x.lastKey = 0) THEN rc := Exhausted
+    ELSE
+      key := Keys(d,x,1);
+      rc := T.StartSocket(c,d.binding,scope,d.set,x.socket,x.interest,interest,key,deadline,x.watch,event,x,x.id);
+      IF rc = Ok THEN
+        IF x.interest = interest THEN INC(d.reused)
+        ELSE
+          IF x.interest = 0 THEN INC(d.adds); INC(d.registered) ELSE INC(d.changes) END;
+          x.hostKey := key; x.interest := interest
+        END;
+        PublishWatch(d,x,key,h)
+      END
+    END
+  END
+RETURN rc END WatchOn;
+
+(** Register a borrowed socket. The generated cookie changes with every interest. *)
+PROCEDURE StartWatch*(VAR d: Driver; VAR c: A.Context; label: INTEGER; scope: A.Scope;
+                      VAR socket: N.Handle; interest,deadline: INTEGER;
+                      VAR h: Watch; VAR event: A.Event): INTEGER;
+VAR rc,key: INTEGER; x: Link;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Find(d,label);
+    IF d.closing THEN rc := Closed
+    ELSIF d.simulated OR (x = NIL) THEN rc := Invalid
+    ELSIF x.connection # 0 THEN rc := Busy
+    ELSIF (serial = Last) OR (x.lastKey = 0) THEN rc := Exhausted
+    ELSE
+      key := Keys(d,x,1);
+      rc := T.Start(c,d.binding,scope,d.set,socket,interest,key,deadline,x.watch,event);
+      IF rc = Ok THEN PublishWatch(d,x,key,h) END
+    END
+  END
+RETURN rc END StartWatch;
+
+(** Validate the current notification before an effect. *)
+PROCEDURE CheckWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; cookie,now: INTEGER): INTEGER;
+VAR rc: INTEGER; x: Link;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Socket(d,h);
+    IF x = NIL THEN rc := Stale ELSE rc := T.Check(c,x.watch,cookie,now) END
+  END
+RETURN rc END CheckWatch;
+
+(** CheckWatch and one read of the watched socket in a single step. On Ok status
+    holds the IO outcome. n is committed even if the watch is then cancelled. *)
+PROCEDURE ReadSome*(VAR d: Driver; VAR c: A.Context; h: Watch; cookie,now: INTEGER;
+                    VAR dst: ARRAY OF BYTE; VAR n,status: INTEGER): INTEGER;
+VAR rc: INTEGER; x: Link;
+BEGIN
+  n := 0; rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Socket(d,h);
+    IF x = NIL THEN rc := Stale ELSE rc := T.ReadSome(c,x.watch,cookie,now,dst,n,status) END
+  END
+RETURN rc END ReadSome;
+
+(** CheckWatch and one write to the watched socket in a single step. After a
+    short transfer send only what follows the first n bytes. *)
+PROCEDURE WriteSome*(VAR d: Driver; VAR c: A.Context; h: Watch; cookie,now: INTEGER;
+                     src: ARRAY OF BYTE; VAR n,status: INTEGER): INTEGER;
+VAR rc: INTEGER; x: Link;
+BEGIN
+  n := 0; rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Socket(d,h);
+    IF x = NIL THEN rc := Stale ELSE rc := T.WriteSome(c,x.watch,cookie,now,src,n,status) END
+  END
+RETURN rc END WriteSome;
+
+(** Move or disarm a watch timer. The registration and cookie stay unchanged. *)
+PROCEDURE RescheduleWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; deadline,now: INTEGER): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Socket(d,h);
+    IF x = NIL THEN rc := Stale ELSE rc := T.Reschedule(c,x.watch,deadline,now) END
+  END
+RETURN rc END RescheduleWatch;
+
+(** Invalidate queued readiness only after successful modification. *)
+PROCEDURE ChangeWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; interest,now: INTEGER): INTEGER;
+VAR rc,key: INTEGER; x: Link;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Socket(d,h);
+    IF x = NIL THEN rc := Stale
+    ELSIF x.lastKey = 0 THEN rc := Exhausted
+    ELSE
+      key := Keys(d,x,1);
+      (* An unchanged persistent interest needs only a fresh logical cookie. *)
+      IF (x.connection # 0) & (x.interest = interest) THEN rc := T.Reissue(c,x.watch,key,now)
+      ELSE
+        rc := T.Change(c,x.watch,interest,key,now);
+        IF (rc = Ok) & (x.connection # 0) THEN x.hostKey := key; x.interest := interest; INC(d.changes) END
+      END;
+      IF rc = Ok THEN
+        x.cookie := key; x.notice := 0; Queue(d,x)
+      END
+    END
+  END
+RETURN rc END ChangeWatch;
+
+PROCEDURE Remove(VAR d: Driver; VAR c: A.Context; x: Link; now: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  rc := T.Finish(c,x.watch,now,x.outcome,x.reason);
+  IF rc = Ok THEN DEC(d.watches); x.cookie := 0; x.notice := 0; x.removing := FALSE
+  ELSIF rc = Pending THEN x.removing := TRUE; x.notice := 0 END;
+  Queue(d,x); Update(x)
+RETURN rc END Remove;
+
+(** On Pending the driver owns detach retries. *)
+PROCEDURE FinishWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; now,outcome,reason: INTEGER): INTEGER;
+VAR rc: INTEGER; x: Link;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Socket(d,h);
+    IF (x = NIL) OR (x.cookie = 0) THEN rc := Stale
+    ELSIF x.removing THEN rc := Pending
+    ELSE x.outcome := outcome; x.reason := reason; rc := Remove(d,c,x,now) END
+  END
+RETURN rc END FinishWatch;
+
+(* The cached source is only a location hint. The full connection and
+   watch identities are checked again even on a hit. *)
+PROCEDURE Renew(VAR d: Driver; VAR c: A.Context; x: Link; connection: Connection;
+                scope: A.Scope; deadline: INTEGER; VAR h: Watch;
+                VAR event: A.Event; VAR report: T.Report): INTEGER;
+VAR rc,key: INTEGER;
+BEGIN
+  IF (x = NIL) OR (h.id = 0) OR (x.watchId # h.id) OR
+     (connection.slot # h.slot) OR (connection.id = 0) OR (connection.id # x.connection) THEN rc := Stale
+  ELSIF (x.cookie # 0) OR x.removing THEN rc := Pending
+  ELSIF x.queued OR (x.hostKey = 0) THEN rc := Busy
+  ELSIF (serial = Last) OR (x.lastKey = 0) THEN rc := Exhausted
+  ELSE
+    rc := T.RenewTimeout(c,x.watch,scope,x.lastKey,deadline,event,report);
+    IF rc = Ok THEN
+      key := Keys(d,x,1); INC(serial); x.watchId := serial; h.id := serial;
+      x.cookie := key; x.reason := 0; x.outcome := 0; x.completion := FALSE;
+      INC(d.watches); INC(d.reused)
+    END
+  END
+RETURN rc END Renew;
+
+(** Keep the installed socket and stop route. Issue fresh logical identities
+    only after the structured operation admits the replacement. *)
+PROCEDURE RenewTimeout*(VAR d: Driver; VAR c: A.Context; connection: Connection;
+                        scope: A.Scope; deadline: INTEGER; VAR h: Watch;
+                        VAR event: A.Event; VAR report: T.Report): INTEGER;
+VAR rc: INTEGER; x: Link;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    IF d.closing THEN rc := Closed
+    ELSE
+      x := Slot(d,h.slot);
+      rc := Renew(d,c,x,connection,scope,deadline,h,event,report)
+    END
+  END
+RETURN rc END RenewTimeout;
+
+PROCEDURE RenewEntry(VAR d: Driver; VAR c: A.Context; i: INTEGER; VAR item: Renewal);
+VAR x: Link; rc: INTEGER;
+BEGIN
+  IF i < d.cached THEN x := d.recent[i] END;
+  IF (x = NIL) OR (x.slot # item.watch.slot) THEN x := Slot(d,item.watch.slot) END;
+  rc := Renew(d,c,x,item.connection,item.scope,item.deadline,item.watch,item.event,item.report);
+  item.status := rc
+END RenewEntry;
+
+(** One owner check and one attempt per entry, including refusals.
+    A rejected batch leaves the entire array untouched. *)
+PROCEDURE RenewBatch*(VAR d: Driver; VAR c: A.Context; VAR items: ARRAY OF Renewal;
+                      count: INTEGER): INTEGER;
+VAR rc,i: INTEGER;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    IF d.closing THEN rc := Closed
+    ELSIF (count < 0) OR (count > LEN(items)) OR (count > d.config.maintenance) THEN rc := Invalid
+    ELSE
+      WHILE i < count DO RenewEntry(d,c,i,items[i]); INC(i) END
+    END
+  END
+RETURN rc END RenewBatch;
+
+(** Return a detached watch's receipt once. *)
+PROCEDURE TakeWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; VAR report: T.Report): INTEGER;
+VAR rc: INTEGER; x: Link;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    x := Socket(d,h);
+    IF x = NIL THEN rc := Stale
+    ELSE rc := T.Take(c,x.watch,report); IF rc = Ok THEN x.watchId := 0; x.completion := FALSE END END
+  END
+RETURN rc END TakeWatch;
+
+PROCEDURE Clock(clock: Time.Clock): INTEGER;
+VAR zero,t: Time.Instant; span: Time.Duration;
+BEGIN Time.Now(clock,t); ASSERT(Time.Elapsed(zero,t,span))
+RETURN Time.InNanoseconds(span) END Clock;
+
+(* Project provider readiness onto a fresh scheduler observation. Repeat
+   after dispatch because a wait, stop, visit or task can change it. *)
+PROCEDURE Observe(VAR d: Driver; VAR c: A.Context; now: INTEGER; VAR view: A.State): INTEGER;
+VAR rc: INTEGER; core: A.State;
+BEGIN
+  rc := Owner(d,c);
+  IF rc = Ok THEN
+    IF now < d.now THEN rc := Invalid ELSE rc := A.Inspect(c,now,core) END
+  END;
+  IF rc = Ok THEN
+    core.immediate := core.immediate OR (d.head # NIL) OR Eligible(d.root,now);
+    IF d.root # NIL THEN core.nextDeadline := Earlier(core.nextDeadline,d.root.due) END;
+    IF d.closing & (d.connections = 0) & core.joined & ~core.immediate &
+       (core.operations = 0) & (core.tasks = 0) & (core.retained = 0) &
+       (core.scopes = 1) & (d.children = 0) & (d.pipes = 0) THEN rc := Drained END;
+    view := core
+  END
+RETURN rc END Observe;
+
+(* Publish once, only on a result carrying state. Clear transient fields
+   even when the caller reuses the previous Ready record. *)
+PROCEDURE Publish(VAR d: Driver; core: A.State; delivery: Link;
+                  notice,wait,visits,probes: INTEGER; VAR state: State);
+VAR s: State;
+BEGIN
+  s.running := core.running; s.draining := d.closing; s.nextDeadline := core.nextDeadline; s.armed := core.armed;
+  s.immediate := core.immediate; s.tasks := core.tasks; s.scopes := core.scopes;
+  s.operations := core.operations; s.retained := core.retained;
+  s.polls := d.polls; s.sleeps := d.sleeps; s.sockets := d.sockets;
+  s.workers := d.workers; s.stale := d.stale;
+  s.connections := d.connections; s.registered := d.registered; s.reused := d.reused;
+  s.adds := d.adds; s.changes := d.changes; s.removes := d.removes;
+  s.sources := d.count; s.watches := d.watches; s.children := d.children;
+  s.pipes := d.pipes; s.workerBytes := d.bytes; s.reaped := d.reaped;
+  IF delivery # NIL THEN
+    s.source.slot := delivery.slot; s.source.id := delivery.id;
+    s.label := delivery.label; s.cookie := notice
+  END;
+  s.waitMillis := wait; s.visits := visits; s.probes := probes;
+  IF visits > 0 THEN s.lastVisited := d.work.label END;
+  state := s
+END Publish;
+
+(** Non-consuming scheduler and provider ledger. *)
+PROCEDURE Inspect*(VAR d: Driver; VAR c: A.Context; now: INTEGER; VAR s: State): INTEGER;
+VAR core: A.State; rc: INTEGER;
+BEGIN
+  rc := Observe(d,c,now,core);
+  IF (rc = Ok) OR (rc = Drained) THEN Publish(d,core,NIL,0,0,0,0,s) END
+RETURN rc END Inspect;
+
+PROCEDURE Timeout(deadline,now,cap: INTEGER): INTEGER;
+VAR span: Time.Duration;
+BEGIN
+  IF deadline # A.Never THEN
+    IF deadline <= now THEN cap := 0
+    ELSIF deadline-now < cap THEN cap := deadline-now END
+  END;
+  ASSERT(Time.Nanoseconds(cap,span))
+RETURN Time.WaitMillis(span) END Timeout;
+
+PROCEDURE Visit(VAR d: Driver; VAR c: A.Context; x: Link; now: INTEGER; service: Service);
+VAR rc: INTEGER;
+BEGIN
+  IF x.cookie # 0 THEN
+    IF ~x.removing THEN
+      rc := T.Check(c,x.watch,x.cookie,now);
+      IF (rc = A.Cancelled) OR (rc = A.TimedOut) THEN x.removing := TRUE; x.outcome := rc END
+    END;
+    IF x.removing THEN
+      rc := Remove(d,c,x,now); ASSERT((rc = Ok) OR (rc = Pending));
+      IF rc = Ok THEN x.completion := ~x.posted; x.posted := TRUE; Queue(d,x) END
+    END
+  END;
+  IF x.jobs # NIL THEN service(d,c,x,VisitSource,0,now) END
+END Visit;
+(* Consume one queued stop so waiting for a child's exit can sleep.
+   A watch keeps its original route across interest changes. *)
+PROCEDURE DeliverStop(VAR d: Driver; VAR c: A.Context; now: INTEGER; service: Service);
+VAR stop: A.Stop; x: Link; rc: INTEGER;
+BEGIN
+  IF A.NextStop(c,d.binding,stop) = Ok THEN
+    x := Locate(d,stop.route);
+    ASSERT((x # NIL) & ((x.watchRoute = stop.route) OR ((x.jobs # NIL) & (x.jobs.jobRoute = stop.route))));
+    IF x.watchRoute # stop.route THEN service(d,c,x,Stop,0,now)
+    ELSE
+      IF ~x.removing THEN x.outcome := stop.cause END;
+      rc := Remove(d,c,x,now); ASSERT((rc = Ok) OR (rc = Pending));
+      IF rc = Ok THEN x.completion := ~x.posted; x.posted := TRUE; Queue(d,x) END
+    END
+  END
+END DeliverStop;
+
+PROCEDURE Route(VAR d: Driver; VAR c: A.Context; key,now: INTEGER; service: Service): INTEGER;
+VAR x: Link; status: INTEGER;
+BEGIN
+  x := Locate(d,key);
+  IF x = NIL THEN INC(d.stale)
+  ELSIF (key = x.hostKey) & (x.cookie = 0) THEN status := Park(d,x)
+  ELSIF (key = x.hostKey) OR ((x.connection = 0) & (key = x.cookie)) THEN
+    INC(d.sockets);
+    IF T.Check(c,x.watch,x.cookie,now) = Ok THEN x.notice := x.cookie; Queue(d,x) ELSE INC(d.stale) END
+  ELSIF x.jobs = NIL THEN INC(d.stale)
+  ELSE service(d,c,x,Readiness,key,now)
+  END
+RETURN status END Route;
+
+PROCEDURE Receipt(x: Link; VAR item: Completion);
+BEGIN
+  item.source.slot := x.slot; item.source.id := x.id;
+  item.watch.slot := x.slot; item.watch.id := x.watchId; item.label := x.label
+END Receipt;
+
+(* Only a contiguous prefix is eligible. Drain in stack-sized chunks
+   until the caller's budget runs out. Never skip a queued local post. *)
+PROCEDURE Collect(VAR d: Driver; VAR c: A.Context; now: INTEGER;
+                  VAR extra: ARRAY OF Completion; limit: INTEGER): INTEGER;
+(* Settlement chunk width. LIMITS.md#batch *)
+VAR n,i,k,width: INTEGER; x: Link; done: BOOLEAN; items: ARRAY 8 OF A.Settlement;
+BEGIN
+  WHILE (n < limit) & ~done DO
+    k := 0;
+    IF d.head = NIL THEN
+      width := limit-n; IF width > LEN(items) THEN width := LEN(items) END;
+      ASSERT(A.SettleStops(c,d.binding,width,items,k) = Ok);
+      IF k = 0 THEN DeliverStop(d,c,now,NIL) END
+    END;
+    IF k > 0 THEN
+      FOR i := 0 TO k-1 DO
+        (* A live watch pins its source through collection. Check the
+           admission, route and producer even on this private path. *)
+        x := items[i].target(Link);
+        ASSERT((x # NIL) & (x.id = items[i].generation) & (x.watchRoute = items[i].route) & (x.jobs = NIL) &
+               (x.watchId # 0) & (x.cookie # 0) & ~x.removing & ~x.queued);
+        ASSERT(T.Accept(x.watch,items[i]) = Ok);
+        (* Persistent membership stays installed. No queue or urgency change. *)
+        IF (n = d.cached) & (n < LEN(d.recent)) THEN d.recent[n] := x; d.cached := n+1 END;
+        DEC(d.watches); x.cookie := 0;
+        Receipt(x,extra[n]); INC(n)
+      END
+    ELSE
+      x := d.head;
+      IF (x = NIL) OR ~x.completion OR (x.jobs # NIL) THEN done := TRUE
+      ELSE
+        ASSERT((x.cookie = 0) & (x.watchId # 0) & x.posted & (x.notice = 0));
+        x.posted := FALSE; x.completion := FALSE; Queue(d,x);
+        (* A queued completion can lead the same renewal batch. Preserve
+           its position so the following local hints stay aligned. *)
+        IF (n = d.cached) & (n < LEN(d.recent)) THEN d.recent[n] := x; d.cached := n+1 END;
+        Receipt(x,extra[n]); INC(n)
+      END
+    END
+  END
+RETURN n END Collect;
+
+PROCEDURE Run(VAR d: Driver; VAR c: A.Context; clock: Time.Clock; capNs: INTEGER;
+                VAR step: A.Step; VAR state: State; service: Service;
+                VAR extra: ARRAY OF Completion; limitExtra: INTEGER; VAR count: INTEGER): INTEGER;
+VAR rc,now,wait,key,flags,n,probes,limit,dispatch,notice,completed: INTEGER; core: A.State; x: Link; idle: BOOLEAN;
+BEGIN
+  now := Clock(clock); rc := Observe(d,c,now,core);
+  IF (rc = Ok) & (capNs < 0) THEN rc := Invalid END;
+  IF (rc = Ok) & core.running THEN rc := Busy END;
+  IF rc = Ok THEN
+    d.delivered := NIL; d.cached := 0; d.now := now;
+    idle := (core.nextDeadline = A.Never) & (d.watches = 0) & (d.children = 0) & (d.pipes = 0);
+    IF ~core.immediate & idle & ((core.operations > 0) OR (core.tasks > 0)) THEN rc := Stranded
+    ELSE
+      IF (capNs > 0) & ~core.immediate & ~idle THEN wait := Timeout(core.nextDeadline,now,capNs) END;
+      IF ~d.simulated THEN
+        INC(d.polls); IF wait > 0 THEN INC(d.sleeps) END;
+        rc := S.FromHost(E.Wait(d.set,wait,key,flags));
+        IF rc = IO.WouldBlock THEN key := 0; rc := Ok
+        ELSIF rc # IO.Ok THEN rc := Failed ELSE rc := Ok END
+      END;
+      now := Clock(clock); d.now := now;
+      IF (rc = Ok) & (key > 0) THEN rc := Route(d,c,key,now,service) END;
+      DeliverStop(d,c,now,service);
+      (* Only hosted sources need visits. The wait counter also marks
+         this turn when the eligible set shrinks during a traversal. *)
+      limit := d.config.visits;
+      x := NextWork(d,now,probes);
+      WHILE (n < limit) & (x # NIL) & (x.visited # d.polls) DO
+        x.visited := d.polls; Visit(d,c,x,now,service); d.work := x; INC(n);
+        IF n < limit THEN x := NextWork(d,now,probes) END
+      END;
+      IF rc = Ok THEN
+        x := d.head;
+        dispatch := A.Drive(c,d.binding,now,d.config.maintenance,(x = NIL) OR d.preferTask,step);
+        ASSERT((dispatch = Ok) OR (dispatch = A.Pending) OR (dispatch = A.Empty));
+        IF dispatch = Ok THEN d.preferTask := FALSE
+        ELSIF x # NIL THEN
+          d.preferTask := TRUE; x.posted := FALSE; x.completion := FALSE; notice := x.notice; x.notice := 0;
+          Queue(d,x); dispatch := Ready;
+          (* A local post may share its watch with a newly queued stop. *)
+          IF (limitExtra > 0) & ((notice # 0) OR (x.cookie = 0)) THEN
+            completed := Collect(d,c,now,extra,limitExtra)
+          END
+        ELSE dispatch := Pending END;
+        rc := Observe(d,c,now,core);
+        IF rc = Ok THEN rc := dispatch END;
+        IF (dispatch = Ready) & (rc = Drained) THEN rc := Ready END
+      END
+    END
+  END;
+  IF (rc = Ok) OR (rc = Pending) OR (rc = Ready) OR (rc = Stranded) OR (rc = Drained) THEN
+    IF rc = Ready THEN d.delivered := x ELSE x := NIL END;
+    Publish(d,core,x,notice,wait,n,probes,state); count := completed
+  END
+RETURN rc END Run;
+
+(** Perform at most one wait and dispatch at most one source or one task. *)
+PROCEDURE Turn*(VAR d: Driver; VAR c: A.Context; clock: Time.Clock; capNs: INTEGER;
+                VAR step: A.Step; VAR state: State; service: Service): INTEGER;
+VAR unused: ARRAY 1 OF Completion; count: INTEGER;
+RETURN Run(d,c,clock,capNs,step,state,service,unused,0,count) END Turn;
+
+(** Watch-only adapter. One normal delivery plus bounded extra completions. *)
+PROCEDURE TurnBatch*(VAR d: Driver; VAR c: A.Context; clock: Time.Clock; capNs: INTEGER;
+                     VAR step: A.Step; VAR state: State;
+                     VAR extra: ARRAY OF Completion; VAR count: INTEGER): INTEGER;
+VAR limit: INTEGER;
+BEGIN
+  limit := LEN(extra);
+  IF limit >= d.config.maintenance THEN limit := d.config.maintenance-1 END
+RETURN Run(d,c,clock,capNs,step,state,NIL,extra,limit,count) END TurnBatch;
+
+(** Stop admission and start coordinated cancellation. Keep turning until Drained. *)
+PROCEDURE Shutdown*(VAR d: Driver; VAR c: A.Context; now: INTEGER): INTEGER;
+VAR core: A.State; rc: INTEGER;
+BEGIN
+  rc := Observe(d,c,now,core);
+  IF rc = Drained THEN rc := Ok END;
+  IF (rc = Ok) & ~d.closing THEN
+    (* Async propagates stops under its maintenance budget. The private
+       supervisors cannot admit work except through this sealed driver. *)
+    d.closing := TRUE; d.now := now; ASSERT(A.Shutdown(c) = Ok)
+  END
+RETURN rc END Shutdown;
+
+(** Release only after task, source, child and result obligations have drained. *)
+PROCEDURE Close*(VAR d: Driver; VAR c: A.Context; now: INTEGER; dispose: Dispose): INTEGER;
+VAR core: A.State; x,p: Link; rc: INTEGER; blank: Driver;
+BEGIN
+  rc := Observe(d,c,now,core);
+  IF rc = Ok THEN rc := Busy
+  ELSIF rc = Drained THEN
+    IF ~d.simulated & (E.Close(d.set) # 0) THEN rc := Failed
+    ELSE
+      d.delivered := NIL; d.cached := 0;
+      x := d.root;
+      WHILE x # NIL DO
+        IF x.left # NIL THEN x := x.left
+        ELSIF x.right # NIL THEN x := x.right
+        ELSE p := x.parent; Replace(d,x,NIL); Unroute(d,x); Drop(x,now,dispose); x := p END
+      END;
+      ASSERT(A.Unbind(c,d.binding) = Ok); d := blank; rc := Ok
+    END
+  END
+RETURN rc END Close;
+END AsyncIO.Dispatch.

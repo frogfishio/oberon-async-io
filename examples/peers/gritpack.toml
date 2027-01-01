@@ -1,0 +1,12 @@
+[package]
+name = "@oberon/async-io-peers"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+files = ["src/**"]
+
+[dependencies]
+"@oberon/stdlib" = "=1.0.0"
+"@oberon/async-io" = "=0.1.0"
+"@oberon/async" = "=0.1.0"
+"@oberon/workers" = "=0.1.0"

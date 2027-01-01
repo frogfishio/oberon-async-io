@@ -1,0 +1,143 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT D := AsyncIO.Driver, A := Async.Structured, W := Workers.Pool, Time, Host;
+
+CONST Count = 8192;
+VAR d: D.Driver; c: A.Context; root: A.Scope; config: D.Config;
+    owners: ARRAY 128 OF D.Source;
+
+(* Deliberately share twenty low digits and cross zero. *)
+PROCEDURE Label(i: INTEGER): INTEGER;
+RETURN (i-4096)*1048576 END Label;
+
+PROCEDURE Start(sim: BOOLEAN);
+VAR l: A.Limits; cfg: W.Config; i: INTEGER;
+BEGIN
+  l.scopes := 1; l.depth := 1; l.tasks := 1; l.bindings := 1; l.operations := 4;
+  config.sources := Count; config.maintenance := 1; config.visits := 1; config.bytes := 1;
+  ASSERT(A.Open(c,l,root) = A.Ok);
+  IF sim THEN ASSERT(D.OpenSimulated(d,c,config) = D.Ok)
+  ELSE ASSERT(D.Open(d,c,config) = D.Ok) END;
+  cfg.program := "/bin/cat"; cfg.argument := "-";
+  cfg.requestLimit := 3; cfg.replyLimit := 3; cfg.bytes := 6; cfg.grace := 1000000;
+  FOR i := 1 TO Count DO
+    IF ~sim & (i >= Count-2) THEN cfg.parallelism := 1 END;
+    IF i <= 128 THEN ASSERT(D.Register(d,c,Label(i),cfg,owners[i-1]) = D.Ok)
+    ELSE ASSERT(D.Add(d,c,Label(i),cfg) = D.Ok) END
+  END;
+  ASSERT(D.Add(d,c,Label(2),cfg) = D.Busy);
+  ASSERT(D.Add(d,c,1,cfg) = D.Full);
+  ASSERT(D.Post(d,c,1) = D.Stale)
+END Start;
+
+PROCEDURE Local();
+VAR clock: Time.Clock; origin: Time.Timestamp; s: D.State; step: A.Step;
+    task: A.Task; result: A.Result; i,k,rc: INTEGER;
+BEGIN
+  Start(TRUE); Time.Simulate(clock,origin);
+  ASSERT(D.Post(d,c,Label(Count)) = D.Ok);
+  ASSERT(D.Turn(d,c,clock,0,step,s) = D.Ready);
+  ASSERT((s.label = Label(Count)) & (s.sources = Count) & ~s.immediate);
+  FOR i := 1 TO Count DO
+    ASSERT(D.Post(d,c,Label(i)) = D.Ok);
+    ASSERT(D.Post(d,c,Label(i)) = D.Ok)
+  END;
+  FOR i := 1 TO Count DO
+    ASSERT(A.Spawn(c,root,i,A.Never,task) = A.Ok);
+    ASSERT(D.Turn(d,c,clock,100,step,s) = D.Ok);
+    ASSERT((step.label = i) & (s.waitMillis = 0));
+    ASSERT(A.Finish(c,task,A.Succeeded,i) = A.Ok);
+    ASSERT(A.TakeTask(c,task,result) = A.Ok);
+    ASSERT(D.Turn(d,c,clock,100,step,s) = D.Ready);
+    ASSERT(s.label = Label(i)); (* fifo *)
+    ASSERT((s.visits = 0) & (s.probes = 1) & (s.polls = 0));
+    ASSERT(D.Post(d,c,s.label) = D.Ok)
+  END;
+  ASSERT(D.Shutdown(d,c,0) = D.Ok);
+  FOR i := 1 TO Count DO
+    ASSERT(D.Turn(d,c,clock,0,step,s) = D.Ready);
+    ASSERT(s.label = Label(i))
+  END;
+  REPEAT rc := D.Turn(d,c,clock,0,step,s); INC(k); ASSERT(k < 32) UNTIL rc = D.Drained;
+  ASSERT(D.Close(d,c,0) = D.Ok); ASSERT(A.Close(c) = A.Ok)
+END Local;
+
+(* Remove queued labels with three active jobs and a live visit cursor.
+   Reuse holes under different labels, then return to the original labels. *)
+PROCEDURE Recycle();
+VAR i,k: INTEGER; cfg: W.Config; fresh: D.Source; sView: D.State;
+BEGIN
+  FOR i := 0 TO 127 DO ASSERT(D.PostSource(d,c,owners[i]) = D.Ok) END;
+  FOR i := 0 TO 127 DO
+    k := (i*73) MOD 128;
+    ASSERT(D.Retire(d,c,owners[k]) = D.Ok)
+  END;
+  FOR i := 0 TO 127 DO
+    ASSERT(D.Register(d,c,i+1,cfg,fresh) = D.Ok);
+    ASSERT(D.Retire(d,c,owners[i]) = D.Stale);
+    owners[i] := fresh
+  END;
+  FOR i := 0 TO 127 DO
+    ASSERT(D.Retire(d,c,owners[i]) = D.Ok);
+    ASSERT(D.Register(d,c,Label(i+1),cfg,owners[i]) = D.Ok)
+  END;
+  ASSERT(D.Inspect(d,c,Host.Monotonic(),sView) = D.Ok);
+  ASSERT((sView.sources = Count) & (sView.workerBytes = 18) & sView.immediate)
+END Recycle;
+
+PROCEDURE Sparse();
+VAR clock: Time.Clock; jobs: ARRAY 3 OF D.Job; src,dst: ARRAY 3 OF BYTE;
+    s: D.State; step: A.Step; p: W.Progress; report: W.Receipt;
+    i,k,n,rc: INTEGER; seen,done: ARRAY 3 OF BOOLEAN;
+BEGIN
+  Start(FALSE);
+  FOR i := 0 TO 2 DO
+    src[0] := 42+i;
+    ASSERT(D.Submit(d,c,Label(Count-i),root,src,0,3,3,3,A.Never,jobs[i]) = D.Ok)
+  END;
+  ASSERT(D.Inspect(d,c,Host.Monotonic(),s) = D.Ok);
+  ASSERT(s.immediate & (s.workerBytes = 18) & (s.children = 3) & (s.pipes = 6));
+  REPEAT
+    rc := D.Turn(d,c,clock,10000000,step,s); INC(n); ASSERT(n < 300);
+    ASSERT((rc = D.Pending) OR (rc = D.Ready));
+    ASSERT(s.visits <= 1); (* budget *)
+    ASSERT((s.probes <= 30) & (s.polls = n));
+    IF n <= 3 THEN
+      ASSERT((s.visits = 1) & (s.waitMillis = 0));
+      i := Count-(s.lastVisited DIV 1048576+4096);
+      ASSERT((i >= 0) & (i < 3) & ~seen[i]); (* sparse *)
+      seen[i] := TRUE
+    END;
+    IF n = 1 THEN Recycle() END;
+    IF rc = D.Ready THEN
+      i := Count-(s.label DIV 1048576+4096);
+      ASSERT((i >= 0) & (i < 3) & ~done[i]);
+      ASSERT(D.Status(d,c,jobs[i],p) = D.Ok);
+      IF p.finished THEN
+        ASSERT(D.TakeJob(d,c,jobs[i],dst,0,3,report) = D.Ok);
+        ASSERT((report.outcome = W.Ok) & (dst[0] = 42+i)); done[i] := TRUE; INC(k)
+      END
+    END
+  UNTIL k = 3;
+  ASSERT(D.Inspect(d,c,Host.Monotonic(),s) = D.Ok);
+  ASSERT((s.workerBytes = 0) & (s.children = 0) & (s.pipes = 0) & (s.reaped = 3));
+  ASSERT(D.Submit(d,c,Label(Count),root,src,0,3,3,1,A.Never,jobs[1]) = D.Ok);
+  ASSERT(D.CancelJob(d,c,jobs[0]) = D.Stale);
+  ASSERT(D.Shutdown(d,c,Host.Monotonic()) = D.Ok);
+  REPEAT
+    rc := D.Turn(d,c,clock,10000000,step,s); INC(n); ASSERT(n < 500);
+    ASSERT((s.visits <= 1) & (s.probes <= 30));
+    ASSERT(D.Status(d,c,jobs[1],p) = D.Ok)
+  UNTIL p.finished;
+  ASSERT(D.TakeJob(d,c,jobs[1],dst,0,3,report) = D.Ok);
+  ASSERT(report.outcome = W.Cancelled);
+  REPEAT rc := D.Turn(d,c,clock,0,step,s); INC(n); ASSERT(n < 550) UNTIL rc = D.Drained;
+  ASSERT((s.reaped = 4) & (s.workerBytes = 0) & (s.pipes = 0) & (s.children = 0));
+  ASSERT(D.Close(d,c,Host.Monotonic()) = D.Ok); ASSERT(A.Close(c) = A.Ok)
+END Sparse;
+
+PROCEDURE main(): INTEGER;
+BEGIN Local(); Sparse()
+RETURN 0 END main;
+END Main.

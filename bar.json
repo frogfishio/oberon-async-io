@@ -1,0 +1,882 @@
+{
+  "format": "oberon.bar/1",
+  "clients": [
+    {
+      "id": "net",
+      "package": "tests/net",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "files",
+      "package": "tests/files",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "driver",
+      "package": "tests/driver",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "scale",
+      "package": "tests/scale",
+      "profiles": [
+        "debug",
+        "optimized",
+        "native-heap"
+      ]
+    },
+    {
+      "id": "peers",
+      "package": "examples/peers",
+      "profiles": [
+        "debug",
+        "optimized",
+        "native-heap"
+      ],
+      "output": "three sessions completed, one holds 100004 of 200004 bytes\nsend after the peer closed: refused\nstalled session: cancelled\nreused slot: completed, late readiness refused\nthree sessions completed, one holds 100004 of 200004 bytes\nsend after the peer closed: refused\nstalled session: timed out\nreused slot: completed, late readiness refused\npeer received 12 frames, 2400048 bytes\nnothing left open\n"
+    }
+  ],
+  "promises": [
+    {
+      "id": "batch-renewal",
+      "statement": "Bounded renewal checks each entry in order and preserves refusals, identities and pending work.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "renew-budget",
+        "renew-order",
+        "renew-tail"
+      ]
+    },
+    {
+      "id": "renew",
+      "statement": "Renewed watches reject both the old watch and its logical readiness cookie.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "renew-watch",
+        "renew-cookie"
+      ]
+    },
+    {
+      "id": "cookie",
+      "statement": "Changing interest rejects earlier readiness.",
+      "clients": [
+        "net"
+      ],
+      "faults": [
+        "cookie"
+      ]
+    },
+    {
+      "id": "guard",
+      "statement": "Cancellation prevents new transfers.",
+      "clients": [
+        "net"
+      ],
+      "faults": [
+        "guard"
+      ]
+    },
+    {
+      "id": "detach",
+      "statement": "A failed detach keeps the watch live.",
+      "clients": [
+        "net"
+      ],
+      "faults": [
+        "detach"
+      ]
+    },
+    {
+      "id": "owner",
+      "statement": "Only the owning runtime may poll a file job.",
+      "clients": [
+        "files"
+      ],
+      "faults": [
+        "owner"
+      ]
+    },
+    {
+      "id": "task",
+      "statement": "A ready task receives service under continuous posts.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "task"
+      ]
+    },
+    {
+      "id": "rotate",
+      "statement": "Eligible application sources alternate.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "rotate"
+      ]
+    },
+    {
+      "id": "ceiling",
+      "statement": "A positive sub-millisecond deadline rounds up.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "ceiling"
+      ]
+    },
+    {
+      "id": "wait",
+      "statement": "A turn polls at most once.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "wait"
+      ]
+    },
+    {
+      "id": "budget",
+      "statement": "A visit budget of one limits maintenance across sparse providers.",
+      "clients": [
+        "scale"
+      ],
+      "faults": [
+        "budget"
+      ]
+    },
+    {
+      "id": "sparse",
+      "statement": "Three eligible providers each get one visit before any gets a second.",
+      "clients": [
+        "scale"
+      ],
+      "faults": [
+        "sparse"
+      ]
+    },
+    {
+      "id": "recycled",
+      "statement": "A stale source cannot post to its replacement.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "recycled"
+      ]
+    },
+    {
+      "id": "reuse",
+      "statement": "Same-interest operations reuse one registration.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "reuse"
+      ]
+    },
+    {
+      "id": "parked",
+      "statement": "Idle readiness parks the registered socket once.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "parked"
+      ]
+    },
+    {
+      "id": "oldlink",
+      "statement": "Detached connection handles cannot detach a replacement.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "oldlink"
+      ]
+    },
+    {
+      "id": "routing",
+      "statement": "Direct routing distinguishes equal page offsets across directories and advances the key on slot reuse.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "routegroup",
+        "routegeneration",
+        "lateevent"
+      ]
+    },
+    {
+      "id": "delivery",
+      "statement": "A delivery for one source cannot redirect lookups for another label or slot.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "otherlabel",
+        "otherslot"
+      ]
+    },
+    {
+      "id": "ledger",
+      "statement": "Turn publishes fresh state after dispatch, clears old deliveries and preserves output on rejection.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "observed",
+        "clear-state",
+        "untouched"
+      ]
+    },
+    {
+      "id": "batch",
+      "statement": "Bounded completions preserve watch identities, local posts and task turns.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "batch-limit",
+        "batch-id",
+        "batch-post",
+        "local-count",
+        "direct-source"
+      ]
+    },
+    {
+      "id": "late",
+      "statement": "Readiness of a stopped session cannot start work on the request that reuses its slot.",
+      "clients": [
+        "peers"
+      ],
+      "faults": [
+        "late"
+      ]
+    },
+    {
+      "id": "once",
+      "statement": "A short write is reported exactly, so no byte is lost or sent twice.",
+      "clients": [
+        "peers"
+      ],
+      "faults": [
+        "resent"
+      ]
+    },
+    {
+      "id": "gone",
+      "statement": "A write after the peer has closed ends as IO.Closed.",
+      "clients": [
+        "peers"
+      ],
+      "faults": [
+        "gone"
+      ]
+    },
+    {
+      "id": "stopped",
+      "statement": "A guarded transfer has no effect once its scope is cancelled.",
+      "clients": [
+        "peers"
+      ],
+      "faults": [
+        "stopped"
+      ]
+    },
+    {
+      "id": "deadline",
+      "statement": "Rescheduling arms exactly the requested deadline.",
+      "clients": [
+        "peers"
+      ],
+      "faults": [
+        "deadline"
+      ]
+    },
+    {
+      "id": "clean",
+      "statement": "A stopped session leaves no registration in the wait set and no connection in the ledger.",
+      "clients": [
+        "peers"
+      ],
+      "faults": [
+        "leftbehind",
+        "unledgered"
+      ]
+    },
+    {
+      "id": "retain",
+      "statement": "A poller keeps the slot of a registration it could not remove, and retries.",
+      "clients": [
+        "net"
+      ],
+      "faults": [
+        "retained",
+        "drained"
+      ]
+    },
+    {
+      "id": "closed",
+      "statement": "Closing a socket first counts as removal.",
+      "clients": [
+        "net"
+      ],
+      "faults": [
+        "closed"
+      ]
+    },
+    {
+      "id": "mismatch",
+      "statement": "Accepting into the wrong kind of value leaves the listener armed.",
+      "clients": [
+        "net"
+      ],
+      "faults": [
+        "mismatch"
+      ]
+    },
+    {
+      "id": "listener",
+      "statement": "A typed listener refuses a write interest before any reservation.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "listener"
+      ]
+    },
+    {
+      "id": "reissue",
+      "statement": "Changing to the same interest still rejects earlier readiness.",
+      "clients": [
+        "driver"
+      ],
+      "faults": [
+        "reissue"
+      ]
+    },
+    {
+      "id": "refused",
+      "statement": "A refused transfer reports no bytes and leaves the status and the buffer alone.",
+      "clients": [
+        "net"
+      ],
+      "faults": [
+        "refused-read",
+        "refused-write"
+      ]
+    },
+    {
+      "id": "forms",
+      "statement": "A borrowed socket accepts only the interests and operations of its form.",
+      "clients": [
+        "net"
+      ],
+      "faults": [
+        "accept-form"
+      ]
+    }
+  ],
+  "faults": [
+    {
+      "id": "direct-source",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "Receipt(x,extra[n]); INC(n)\n      END\n    ELSE",
+      "new": "Receipt(x,extra[n]); extra[n].source.id := 0; INC(n)\n      END\n    ELSE",
+      "caught": {
+        "at": "(* direct-source *)"
+      }
+    },
+    {
+      "id": "renew-budget",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "(count > d.config.maintenance)",
+      "new": "(count > d.config.maintenance+1)",
+      "caught": {
+        "at": "(* renew-budget *)"
+      }
+    },
+    {
+      "id": "renew-order",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "(x = NIL) OR (x.slot # item.watch.slot)",
+      "new": "(x = NIL)",
+      "caught": {
+        "at": "(* renew-order *)"
+      }
+    },
+    {
+      "id": "renew-tail",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "WHILE i < count DO RenewEntry",
+      "new": "WHILE i < count-1 DO RenewEntry",
+      "caught": {
+        "at": "(* renew-tail *)"
+      }
+    },
+    {
+      "id": "renew-watch",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "x.watchId := serial; h.id := serial;\n      x.cookie := key",
+      "new": "h.id := x.watchId;\n      x.cookie := key",
+      "caught": {
+        "at": "(* renew-watch *)"
+      }
+    },
+    {
+      "id": "renew-cookie",
+      "client": "driver",
+      "file": "src/AsyncIO/Watches.ob",
+      "old": "w.key := key; w.attached := TRUE; w.draining := FALSE",
+      "new": "w.attached := TRUE; w.draining := FALSE",
+      "caught": {
+        "at": "(* renew-cookie *)"
+      }
+    },
+    {
+      "id": "local-count",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "DEC(d.watches); x.cookie := 0;\n        Receipt(x,extra[n])",
+      "new": "x.cookie := 0;\n        Receipt(x,extra[n])",
+      "caught": {
+        "at": "(* local-count *)"
+      }
+    },
+    {
+      "id": "cookie",
+      "file": "src/AsyncIO/Watches.ob",
+      "client": "net",
+      "old": "w.key # key",
+      "new": "FALSE",
+      "caught": {
+        "at": "(* cookie *)"
+      }
+    },
+    {
+      "id": "guard",
+      "file": "src/AsyncIO/Watches.ob",
+      "client": "net",
+      "old": "ELSE rc := A.Check(ctx,w.producer,now) END",
+      "new": "ELSE rc := A.Ok END",
+      "caught": {
+        "at": "(* guard *)"
+      }
+    },
+    {
+      "id": "detach",
+      "file": "src/AsyncIO/Watches.ob",
+      "client": "net",
+      "old": "IF ~K.Gone(err) THEN",
+      "new": "IF FALSE THEN",
+      "caught": {
+        "at": "(* detach *)"
+      }
+    },
+    {
+      "id": "owner",
+      "file": "src/AsyncIO/Files.ob",
+      "client": "files",
+      "old": "op.owner = A.Identity(rt)",
+      "new": "TRUE",
+      "caught": {
+        "at": "F.Poll(first, foreign, 0) = A.Invalid); (* owner *)"
+      }
+    },
+    {
+      "id": "task",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "(x = NIL) OR d.preferTask",
+      "new": "(x = NIL)",
+      "caught": {
+        "at": "(* task *)"
+      }
+    },
+    {
+      "id": "rotate",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "Queue(d,x); dispatch := Ready",
+      "new": "dispatch := Ready",
+      "caught": {
+        "at": "(* rotate *)"
+      }
+    },
+    {
+      "id": "ceiling",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "RETURN Time.WaitMillis(span)",
+      "new": "RETURN Time.InMilliseconds(span)",
+      "caught": {
+        "at": "(* ceiling *)"
+      }
+    },
+    {
+      "id": "wait",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "INC(d.polls);",
+      "new": "INC(d.polls,2);",
+      "caught": {
+        "at": "(* wait *)"
+      }
+    },
+    {
+      "id": "budget",
+      "client": "scale",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "limit := d.config.visits;",
+      "new": "limit := d.config.visits+1;",
+      "caught": {
+        "at": "(* budget *)"
+      }
+    },
+    {
+      "id": "sparse",
+      "client": "scale",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "p := d.work;",
+      "new": "p := NIL;",
+      "caught": {
+        "at": "(* sparse *)"
+      }
+    },
+    {
+      "id": "recycled",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "(x.id # source.id)",
+      "new": "FALSE",
+      "caught": {
+        "at": "(* recycled *)"
+      }
+    },
+    {
+      "id": "reuse",
+      "client": "driver",
+      "file": "src/AsyncIO/Watches.ob",
+      "old": "IF previous = 0 THEN",
+      "new": "IF TRUE THEN",
+      "caught": {
+        "at": "(* reuse-start *)"
+      }
+    },
+    {
+      "id": "parked",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "THEN status := Park(d,x)",
+      "new": "THEN status := Ok",
+      "caught": {
+        "at": "(* parked *)"
+      }
+    },
+    {
+      "id": "oldlink",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "(x.connection # h.id)",
+      "new": "FALSE",
+      "caught": {
+        "at": "(* oldlink *)"
+      }
+    },
+    {
+      "id": "otherlabel",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "IF (x = NIL) OR (x.label # label) THEN",
+      "new": "IF x = NIL THEN",
+      "caught": {
+        "at": "(* other-label *)"
+      }
+    },
+    {
+      "id": "routegroup",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "group := n DIV Width; r := d.routes;",
+      "new": "group := 0; r := d.routes;",
+      "caught": {
+        "at": "(* route-group *)"
+      }
+    },
+    {
+      "id": "lateevent",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "((x.connection = 0) & (key = x.cookie))",
+      "new": "((x.connection = 0) & (x.cookie # 0))",
+      "caught": {
+        "at": "(* late-event *)"
+      }
+    },
+    {
+      "id": "routegeneration",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "x.lastKey := d.watermark+i",
+      "new": "x.lastKey := i",
+      "caught": {
+        "at": "(* route-generation *)"
+      }
+    },
+    {
+      "id": "otherslot",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "IF (x = NIL) OR (x.slot # i) THEN",
+      "new": "IF x = NIL THEN",
+      "caught": {
+        "at": "(* other-slot *)"
+      }
+    },
+    {
+      "id": "observed",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "IF rc = Ok THEN rc := dispatch END",
+      "new": "IF rc = Ok THEN core.running := FALSE; rc := dispatch END",
+      "caught": {
+        "at": "(* observed *)"
+      }
+    },
+    {
+      "id": "clear-state",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "IF delivery # NIL THEN",
+      "new": "s.cookie := state.cookie; IF delivery # NIL THEN",
+      "caught": {
+        "at": "(* clear-state *)"
+      }
+    },
+    {
+      "id": "untouched",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "(capNs < 0) THEN rc := Invalid",
+      "new": "(capNs < 0) THEN state.label := 0; rc := Invalid",
+      "caught": {
+        "at": "(* untouched *)"
+      }
+    },
+    {
+      "id": "batch-limit",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "limit := d.config.maintenance-1",
+      "new": "limit := d.config.maintenance",
+      "caught": {
+        "at": "(* batch-limit *)"
+      }
+    },
+    {
+      "id": "batch-id",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "item.watch.id := x.watchId",
+      "new": "item.watch.id := 0",
+      "caught": {
+        "at": "(* batch-id *)"
+      }
+    },
+    {
+      "id": "batch-post",
+      "client": "driver",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "OR (x.jobs # NIL) THEN done := TRUE",
+      "new": "OR (x.jobs # NIL) THEN done := TRUE; IF x # NIL THEN INC(n) END",
+      "caught": {
+        "at": "(* batch-post *)"
+      }
+    },
+    {
+      "id": "late",
+      "client": "peers",
+      "file": "src/AsyncIO/Watches.ob",
+      "old": "w.key # key",
+      "new": "FALSE",
+      "caught": {
+        "at": "(* late *)"
+      }
+    },
+    {
+      "id": "resent",
+      "client": "peers",
+      "file": "src/AsyncIO/Sockets.ob",
+      "old": "rc := TCP.WriteSome(s.stream,src,0,LEN(src),n)",
+      "new": "rc := TCP.WriteSome(s.stream,src,0,LEN(src),n); IF n > 1 THEN DEC(n) END",
+      "caught": {
+        "at": "(* every byte once *)"
+      }
+    },
+    {
+      "id": "gone",
+      "client": "peers",
+      "file": "src/AsyncIO/Sockets.ob",
+      "old": "rc := TCP.WriteSome(s.stream,src,0,LEN(src),n)",
+      "new": "rc := TCP.WriteSome(s.stream,src,0,LEN(src),n); IF rc = IO.Closed THEN rc := IO.Failed END",
+      "caught": {
+        "at": "(* peer gone *)"
+      }
+    },
+    {
+      "id": "stopped",
+      "client": "peers",
+      "file": "src/AsyncIO/Watches.ob",
+      "old": "IF rc = A.Ok THEN status := K.ReadSome",
+      "new": "IF rc # A.Stale THEN status := K.ReadSome",
+      "caught": {
+        "at": "(* no effect after cancel *)"
+      }
+    },
+    {
+      "id": "deadline",
+      "client": "peers",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "rc := T.Reschedule(c,x.watch,deadline,now)",
+      "new": "rc := T.Reschedule(c,x.watch,A.Never,now)",
+      "caught": {
+        "at": "(* deadline *)"
+      }
+    },
+    {
+      "id": "leftbehind",
+      "client": "peers",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "IF ~K.Gone(K.Leave(d.set,x.socket)) THEN",
+      "new": "IF FALSE THEN",
+      "caught": {
+        "at": "(* left behind *)"
+      }
+    },
+    {
+      "id": "unledgered",
+      "client": "peers",
+      "file": "src/AsyncIO/Dispatch.ob",
+      "old": "x.connection := 0; DEC(d.connections)",
+      "new": "x.connection := 0",
+      "caught": {
+        "at": "(* no registration *)"
+      }
+    },
+    {
+      "id": "retained",
+      "client": "net",
+      "file": "src/AsyncIO/Net.ob",
+      "old": "ELSE p.watches[i].draining := TRUE END",
+      "new": "ELSE p.watches[i] := blank; DEC(p.count) END",
+      "caught": {
+        "at": "(* retained *)"
+      }
+    },
+    {
+      "id": "drained",
+      "client": "net",
+      "file": "src/AsyncIO/Net.ob",
+      "old": "ELSIF p.watches[i].draining THEN\n        IF",
+      "new": "ELSIF FALSE THEN\n        IF",
+      "caught": {
+        "at": "(* drained *)"
+      }
+    },
+    {
+      "id": "closed",
+      "client": "net",
+      "file": "src/AsyncIO/Sockets.ob",
+      "old": "(status = IO.Ok) OR (status = IO.Closed)",
+      "new": "status = IO.Ok",
+      "caught": {
+        "at": "(* closed first *)"
+      }
+    },
+    {
+      "id": "mismatch",
+      "client": "net",
+      "file": "src/AsyncIO/Net.ob",
+      "old": "K.Accept(p.watches[i].socket,stream);\n    IF status # Invalid THEN",
+      "new": "K.Accept(p.watches[i].socket,stream);\n    IF TRUE THEN",
+      "caught": {
+        "at": "(* still armed *)"
+      }
+    },
+    {
+      "id": "listener",
+      "client": "driver",
+      "file": "src/AsyncIO/Sockets.ob",
+      "old": "((interest = Write) & (s.form # Listener))",
+      "new": "(interest = Write)",
+      "caught": {
+        "at": "(* listener reads *)"
+      }
+    },
+    {
+      "id": "reissue",
+      "client": "driver",
+      "file": "src/AsyncIO/Watches.ob",
+      "old": "IF rc = A.Ok THEN w.key := key END END\nRETURN rc END Reissue",
+      "new": "IF rc = A.Ok THEN rc := A.Ok END END\nRETURN rc END Reissue",
+      "caught": {
+        "at": "(* reissued *)"
+      }
+    },
+    {
+      "id": "refused-read",
+      "client": "net",
+      "file": "src/AsyncIO/Watches.ob",
+      "old": "n := 0;\n  IF LEN(dst) = 0",
+      "new": "IF LEN(dst) = 0",
+      "caught": {
+        "at": "(* no bytes read *)"
+      }
+    },
+    {
+      "id": "refused-write",
+      "client": "net",
+      "file": "src/AsyncIO/Watches.ob",
+      "old": "n := 0;\n  IF LEN(src) = 0",
+      "new": "IF LEN(src) = 0",
+      "caught": {
+        "at": "(* no bytes written *)"
+      }
+    },
+    {
+      "id": "accept-form",
+      "client": "net",
+      "file": "src/AsyncIO/Sockets.ob",
+      "old": "IF s.form = Raw THEN rc := S.FromHost(N.Accept(handle,s.raw))",
+      "new": "IF TRUE THEN rc := S.FromHost(N.Accept(handle,s.raw))",
+      "caught": {
+        "at": "(* raw accept refused *)"
+      }
+    }
+  ],
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  }
+}

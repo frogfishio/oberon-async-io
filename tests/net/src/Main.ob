@@ -1,6 +1,8 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
-IMPORT IO, S := Net.Status, A := Async, T := AsyncIO.Net, N := Host.Net;
-VAR rt, foreign: A.Runtime; poll: T.Poller; listener: N.Handle;
+IMPORT X := Async.Structured, W := AsyncIO.Watches, E := Host.Events, IO, S := Net.Status, A := Async, T := AsyncIO.Net, N := Host.Net, TCP := Net.TCP, IP := Net.IP, K := AsyncIO.Sockets;
+VAR ctx,otherCtx: X.Context; rt, foreign: A.Runtime; poll: T.Poller; listener: N.Handle;
     buf: ARRAY 70000 OF BYTE;
 
 PROCEDURE Number(n: INTEGER): STRING;
@@ -131,6 +133,236 @@ BEGIN
   ASSERT(T.Pending(poll) = 0)
 END Ownership;
 
+(* Take the registration away behind the poller, so its own removal fails. *)
+PROCEDURE Retained(endpoint: STRING);
+VAR a,b: N.Handle; e: T.Event; id,n,rc: INTEGER;
+BEGIN
+  ASSERT(T.Arm(poll,rt,listener,T.Accepting,id) = T.Ok);
+  ASSERT(S.FromHost(E.Remove(poll.set,listener)) = IO.Ok);
+  ASSERT(T.Cancel(poll,rt,id) = T.Cleanup);
+  ASSERT(T.Pending(poll) = 1); (* retained *)
+  Take(id,A.Cancelled,0);
+  ASSERT(T.Close(poll) = T.Busy); ASSERT(T.Cancel(poll,foreign,id) = T.Stale);
+  ASSERT(T.Cancel(poll,rt,id) = T.Cleanup); ASSERT(T.Pending(poll) = 1);
+  ASSERT(S.FromHost(E.Add(poll.set,listener,1,id)) = IO.Ok);
+  ASSERT(T.Cancel(poll,rt,id) = T.Ok); ASSERT(T.Pending(poll) = 0);
+  ASSERT(T.Cancel(poll,rt,id) = T.Stale);
+  (* A notice for a drained watch retries the removal and is not delivered. *)
+  ASSERT(T.Arm(poll,rt,listener,T.Accepting,id) = T.Ok);
+  ASSERT(S.FromHost(E.Remove(poll.set,listener)) = IO.Ok);
+  ASSERT(T.Cancel(poll,rt,id) = T.Cleanup); Take(id,A.Cancelled,0);
+  ASSERT(S.FromHost(E.Add(poll.set,listener,1,id)) = IO.Ok);
+  rc := S.FromHost(N.Connect(a,endpoint)); ASSERT((rc = IO.Ok) OR (rc = IO.WouldBlock));
+  ASSERT(T.Wait(poll,2000,e) = T.Again); ASSERT(T.Pending(poll) = 0); (* drained *)
+  ASSERT(T.Arm(poll,rt,listener,T.Accepting,id) = T.Ok); Ready(id,e);
+  ASSERT(T.Accept(poll,rt,e,b) = T.Ok); Take(id,A.Succeeded,0);
+  (* Take the byte away after its notice. The watch stays armed. *)
+  IF rc = IO.WouldBlock THEN ASSERT(N.Finish(a) = 0) END;
+  buf[0] := 69; ASSERT(N.WriteSome(a,buf,0,1,n) = 0);
+  ASSERT(T.Arm(poll,rt,b,T.Read,id) = T.Ok); Ready(id,e);
+  ASSERT(N.ReadSome(b,buf,1,1,n) = 0); ASSERT(buf[1] = 69);
+  ASSERT(T.ReadSome(poll,rt,e,buf,1,1,n) = T.Again); ASSERT((n = 0) & (T.Pending(poll) = 1)); (* would block *)
+  ASSERT(T.Cancel(poll,rt,id) = T.Ok); Take(id,A.Cancelled,0);
+  (* The transfer counts even when the cleanup after it fails. *)
+  buf[0] := 70; ASSERT(N.WriteSome(a,buf,0,1,n) = 0);
+  ASSERT(T.Arm(poll,rt,b,T.Read,id) = T.Ok); Ready(id,e);
+  ASSERT(S.FromHost(E.Remove(poll.set,b)) = IO.Ok); buf[1] := 0;
+  ASSERT(T.ReadSome(poll,rt,e,buf,1,1,n) = T.Cleanup);
+  ASSERT((n = 1) & (buf[1] = 70)); Take(id,A.Succeeded,1);
+  ASSERT(T.ReadSome(poll,rt,e,buf,1,1,n) = T.Stale); ASSERT(T.Pending(poll) = 1);
+  (* Closing the socket ends its registration, and the poller can tell. *)
+  ASSERT(S.FromHost(N.Close(b)) = IO.Ok);
+  ASSERT(T.Cancel(poll,rt,id) = T.Ok); ASSERT(T.Pending(poll) = 0); (* closed first *)
+  ASSERT(S.FromHost(N.Close(a)) = IO.Ok)
+END Retained;
+
+(* Net.TCP values through the same poller. *)
+PROCEDURE Typed(raw: STRING);
+VAR local: IP.Endpoint; server: TCP.Listener; a,b,other: TCP.Stream; h: N.Handle;
+    e: T.Event; id,n,rc: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0",local)); ASSERT(TCP.Listen(server,local,2) = IO.Ok);
+  ASSERT(TCP.Port(server,n) = IO.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:"+Number(n),local));
+  id := 77; ASSERT(T.ArmStream(poll,rt,a,T.Accepting,id) = T.Invalid);
+  ASSERT(T.ArmStream(poll,rt,a,T.Read,id) = T.Closed); ASSERT((id = 77) & (T.Pending(poll) = 0));
+  rc := TCP.Connect(a,local);
+  IF rc = IO.WouldBlock THEN
+    ASSERT(T.ArmStream(poll,rt,a,T.Connecting,id) = T.Ok); Ready(id,e);
+    ASSERT(T.Finish(poll,rt,e) = T.Ok); Take(id,A.Succeeded,0)
+  ELSE ASSERT(rc = IO.Ok) END;
+  ASSERT(T.ArmListener(poll,rt,server,id) = T.Ok); Ready(id,e);
+  ASSERT(T.Accept(poll,rt,e,h) = T.Invalid); ASSERT(A.Status(rt,id) = A.Pending); (* still armed *)
+  ASSERT(T.AcceptStream(poll,rt,e,b) = T.Ok); Take(id,A.Succeeded,0);
+  ASSERT(T.AcceptStream(poll,rt,e,other) = T.Stale);
+  buf[0] := 71; buf[1] := 0;
+  ASSERT(T.ArmStream(poll,rt,a,T.Write,id) = T.Ok); Ready(id,e);
+  ASSERT(T.WriteSome(poll,rt,e,buf,0,1,n) = T.Ok); Take(id,A.Succeeded,1);
+  ASSERT(T.ArmStream(poll,rt,b,T.Read,id) = T.Ok); Ready(id,e);
+  ASSERT(T.ReadSome(poll,rt,e,buf,1,8,n) = T.Ok); ASSERT((n = 1) & (buf[1] = 71)); Take(id,A.Succeeded,1);
+  ASSERT((TCP.Close(a) = IO.Ok) & (TCP.Close(b) = IO.Ok) & (TCP.CloseListener(server) = IO.Ok));
+  (* The other mismatch: a Host.Net listener cannot fill a stream. *)
+  ASSERT(IP.ParseEndpoint(raw,local)); rc := TCP.Connect(a,local);
+  ASSERT((rc = IO.Ok) OR (rc = IO.WouldBlock));
+  ASSERT(T.Arm(poll,rt,listener,T.Accepting,id) = T.Ok); Ready(id,e);
+  ASSERT(T.AcceptStream(poll,rt,e,b) = T.Invalid); ASSERT(T.Accept(poll,rt,e,h) = T.Ok);
+  Take(id,A.Succeeded,0);
+  ASSERT(TCP.Close(a) = IO.Ok); ASSERT(S.FromHost(N.Close(h)) = IO.Ok)
+END Typed;
+
+PROCEDURE Notice(VAR set: E.Handle; cookie: INTEGER);
+VAR key,flags: INTEGER;
+BEGIN ASSERT(S.FromHost(E.Wait(set,2000,key,flags)) = IO.Ok); ASSERT(key = cookie) END Notice;
+
+(* The three forms of a borrowed socket, used directly. *)
+PROCEDURE Forms(raw: STRING);
+VAR set: E.Handle; local: IP.Endpoint; server: TCP.Listener; a,b,c,other: TCP.Stream; h: N.Handle;
+    door,from,into,plain,accepted: K.Socket; n,rc: INTEGER;
+BEGIN
+  ASSERT(S.FromHost(E.Create(set)) = IO.Ok);
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0",local)); ASSERT(TCP.Listen(server,local,2) = IO.Ok);
+  ASSERT(TCP.Port(server,n) = IO.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:"+Number(n),local));
+  (* A typed listener has one interest and moves no bytes. *)
+  K.OfListener(server,door);
+  ASSERT(K.Accepts(door,K.Read) & ~K.Accepts(door,K.Write) & ~K.Accepts(door,3));
+  ASSERT(K.Join(set,door,K.Write,20) = IO.InvalidRange); ASSERT(K.Join(set,door,K.Read,21) = IO.Ok);
+  ASSERT(K.Change(set,door,K.Read,22) = IO.InvalidRange);
+  n := 5; ASSERT(K.ReadSome(door,WINDOW(buf,0,1),n) = IO.Busy); ASSERT(n = 0);
+  n := 5; ASSERT(K.WriteSome(door,WINDOW(buf,0,1),n) = IO.Busy); ASSERT(n = 0);
+  ASSERT(K.Finish(door) = IO.Busy);
+  rc := TCP.Connect(a,local); K.OfStream(a,from);
+  IF rc = IO.WouldBlock THEN
+    ASSERT(K.Join(set,from,K.Write,23) = IO.Ok);
+    REPEAT rc := K.Finish(from) UNTIL rc # IO.WouldBlock;
+    ASSERT(K.Leave(set,from) = IO.Ok)
+  END;
+  ASSERT(rc = IO.Ok); Notice(set,21);
+  ASSERT(K.Accept(door,h) = IO.InvalidRange); (* raw accept refused *)
+  ASSERT(K.AcceptStream(door,b) = IO.Ok);
+  ASSERT(K.Leave(set,door) = IO.Ok); ASSERT(~K.Gone(K.Leave(set,door)));
+  (* A stream takes either interest. The change is one step. *)
+  K.OfStream(b,into); ASSERT(K.Accepts(into,K.Read) & K.Accepts(into,K.Write) & ~K.Accepts(into,0));
+  ASSERT(K.AcceptStream(into,other) = IO.InvalidRange);
+  buf[0] := 81; buf[1] := 0; buf[2] := 82;
+  ASSERT(K.WriteSome(from,WINDOW(buf,0,1),n) = IO.Ok); ASSERT(n = 1);
+  ASSERT(K.Join(set,into,K.Read,24) = IO.Ok); Notice(set,24);
+  ASSERT(K.Change(set,into,3,25) = IO.InvalidRange);
+  ASSERT(K.Change(set,into,K.Write,25) = IO.Ok); Notice(set,25);
+  ASSERT(K.ReadSome(into,WINDOW(buf,1,1),n) = IO.Ok); ASSERT((n = 1) & (buf[1] = 81) & (buf[2] = 82));
+  ASSERT(K.ReadSome(into,WINDOW(buf,1,1),n) = IO.WouldBlock); ASSERT(n = 0);
+  ASSERT(K.Gone(K.Leave(set,into)));
+  (* A Host.Net handle, as a listener and as a connection. *)
+  K.OfHandle(listener,plain); ASSERT(K.Accepts(plain,K.Read) & K.Accepts(plain,K.Write) & ~K.Accepts(plain,3));
+  ASSERT(IP.ParseEndpoint(raw,local)); rc := TCP.Connect(c,local); ASSERT((rc = IO.Ok) OR (rc = IO.WouldBlock));
+  ASSERT(K.Join(set,plain,K.Read,26) = IO.Ok); Notice(set,26);
+  ASSERT(K.AcceptStream(plain,other) = IO.InvalidRange); ASSERT(K.Accept(plain,h) = IO.Ok);
+  ASSERT(K.Leave(set,plain) = IO.Ok);
+  K.OfHandle(h,accepted); ASSERT(K.Join(set,accepted,K.Write,27) = IO.Ok); Notice(set,27);
+  ASSERT(K.WriteSome(accepted,WINDOW(buf,2,1),n) = IO.Ok); ASSERT(n = 1);
+  (* Closing the socket first is proof that the registration is gone. *)
+  ASSERT(S.FromHost(N.Close(h)) = IO.Ok); ASSERT(K.Leave(set,accepted) = IO.Closed); ASSERT(K.Gone(IO.Closed));
+  ASSERT((TCP.Close(a) = IO.Ok) & (TCP.Close(b) = IO.Ok) & (TCP.Close(c) = IO.Ok));
+  ASSERT(TCP.CloseListener(server) = IO.Ok); ASSERT(S.FromHost(E.Close(set)) = IO.Ok)
+END Forms;
+
+PROCEDURE Structured(endpoint: STRING);
+VAR a,b: N.Handle; set: E.Handle; w: W.Watch; report: W.Report;
+    l: X.Limits; root: X.Scope; binding: X.Binding; event: X.Event; s: K.Socket;
+    target: X.Target; receipts: ARRAY 1 OF X.Settlement; count: INTEGER;
+    step: X.Step; stop: X.Stop; state: X.State; key,flags,n,status: INTEGER;
+BEGIN
+  Pair(a,b,endpoint);
+  l.tasks := 0; l.depth := 1; l.scopes := 1; l.bindings := 1; l.operations := 1;
+  ASSERT(X.Open(ctx,l,root) = X.Ok); ASSERT(X.Bind(ctx,binding) = X.Ok);
+  ASSERT(S.FromHost(E.Create(set)) = IO.Ok);
+  ASSERT(W.StartTo(ctx,binding,root,set,b,0,W.Read,8,0,w,event,NIL,1) = X.Invalid);
+  NEW(target); ASSERT(target # NIL);
+  ASSERT(W.StartTo(ctx,binding,root,set,b,0,W.Read,8,0,w,event,target,0) = X.Invalid);
+  ASSERT(W.StartTo(ctx,binding,root,set,b,0,W.Read,8,0,w,event,target,42) = X.Ok);
+  ASSERT(X.SettleStops(ctx,binding,1,receipts,count) = X.Ok);
+  ASSERT((count = 1) & (receipts[0].target = target) & (receipts[0].generation = 42));
+  ASSERT(W.Accept(w,receipts[0]) = X.Ok); ASSERT(W.Accept(w,receipts[0]) = X.Stale);
+  ASSERT(W.Take(ctx,w,report) = X.Ok); ASSERT(report.result.outcome = X.TimedOut);
+  (* The same start for a socket in any form. *)
+  K.OfHandle(b,s);
+  ASSERT(W.StartSocket(ctx,binding,root,set,s,W.Read,W.Read,8,0,w,event,NIL,1) = X.Invalid);
+  ASSERT(W.StartSocket(ctx,binding,root,set,s,W.Read,W.Read,8,0,w,event,target,0) = X.Invalid);
+  ASSERT(W.StartSocket(ctx,binding,root,set,s,W.Read,3,8,0,w,event,target,43) = X.Invalid);
+  ASSERT(W.StartSocket(ctx,binding,root,set,s,W.Read,W.Read,8,0,w,event,target,43) = X.Ok);
+  ASSERT(X.SettleStops(ctx,binding,1,receipts,count) = X.Ok);
+  ASSERT((count = 1) & (receipts[0].generation = 43));
+  ASSERT(W.Accept(w,receipts[0]) = X.Ok); ASSERT(W.Take(ctx,w,report) = X.Ok);
+  ASSERT(S.FromHost(E.Remove(set,b)) = IO.Ok); FREE(target);
+  ASSERT(W.StartOn(ctx,binding,root,set,b,0,W.Read,9,X.Never,w,event) = X.Ok);
+  ASSERT(W.Finish(ctx,w,0,X.Succeeded,0) = X.Ok);
+  ASSERT(W.Take(ctx,w,report) = X.Ok);
+  ASSERT(W.StartOn(ctx,binding,root,set,b,W.Read,W.Write,10,X.Never,w,event) = X.Ok);
+  ASSERT(S.FromHost(E.Wait(set,2000,key,flags)) = IO.Ok); ASSERT(key = 10);
+  ASSERT(W.Finish(ctx,w,0,X.Succeeded,0) = X.Ok);
+  ASSERT(W.Take(ctx,w,report) = X.Ok);
+  ASSERT(S.FromHost(E.Remove(set,b)) = IO.Ok);
+  ASSERT(W.Start(ctx,binding,root,set,b,W.Read,11,X.Never,w,event) = X.Ok);
+  ASSERT(W.Reissue(ctx,w,12,0) = X.Invalid);
+  Send(a,1); ASSERT(S.FromHost(E.Wait(set,2000,key,flags)) = IO.Ok);
+  ASSERT((key = 11) & (W.Check(ctx,w,key,0) = X.Ok));
+  ASSERT(W.Reschedule(ctx,w,42,0) = X.Ok);
+  ASSERT(W.Reschedule(ctx,w,X.Never,0) = X.Ok);
+  ASSERT(W.Change(ctx,w,W.Write,12,0) = X.Ok);
+  ASSERT(W.Check(ctx,w,key,0) = X.Stale); (* cookie *)
+  (* A refused transfer reports no bytes and leaves the rest alone. *)
+  n := 5; status := 77; buf[0] := 3;
+  ASSERT(W.ReadSome(ctx,w,key,0,WINDOW(buf,0,1),n,status) = X.Stale);
+  ASSERT((n = 0) & (status = 77) & (buf[0] = 3)); (* no bytes read *)
+  n := 5; ASSERT(W.WriteSome(ctx,w,key,0,WINDOW(buf,0,1),n,status) = X.Stale);
+  ASSERT((n = 0) & (status = 77)); (* no bytes written *)
+  n := 5; ASSERT(W.ReadSome(ctx,w,12,0,WINDOW(buf,0,0),n,status) = X.Invalid); ASSERT(n = 0);
+  n := 5; ASSERT(W.WriteSome(ctx,w,12,0,WINDOW(buf,0,0),n,status) = X.Invalid); ASSERT(n = 0);
+  ASSERT(W.Finish(otherCtx,w,0,X.Succeeded,0) = X.Stale);
+  ASSERT(X.CancelScope(ctx,root) = X.Ok);
+  ASSERT(W.Check(ctx,w,12,0) = X.Cancelled); (* guard *)
+  ASSERT(X.NextStop(ctx,binding,stop) = X.Ok); ASSERT(stop.route = 11);
+  ASSERT(X.NextStop(ctx,binding,stop) = X.Empty);
+  (* Force an actual Remove failure and restore the registration for retry. *)
+  ASSERT(S.FromHost(E.Remove(set,b)) = IO.Ok);
+  ASSERT(W.Finish(ctx,w,0,X.Succeeded,1) = X.Pending); (* detach *)
+  ASSERT(W.Take(ctx,w,report) = X.Pending);
+  ASSERT(X.Next(ctx,0,8,step) = X.Pending); ASSERT(~X.Joined(ctx,root));
+  ASSERT(X.Unbind(ctx,binding) = X.Busy);
+  ASSERT(S.FromHost(E.Add(set,b,W.Write,12)) = IO.Ok);
+  ASSERT(W.Finish(ctx,w,0,X.Succeeded,1) = X.Ok);
+  ASSERT(W.Finish(ctx,w,0,X.Succeeded,1) = X.Stale);
+  ASSERT(X.Next(ctx,0,8,step) = X.Pending); ASSERT(X.Joined(ctx,root));
+  ASSERT(X.Inspect(ctx,0,state) = X.Ok); ASSERT((state.operations = 0) & (state.retained = 1));
+  ASSERT(W.Take(ctx,w,report) = X.Ok);
+  ASSERT((report.cleanup # IO.Ok) & (report.result.outcome = X.Cancelled));
+  ASSERT(W.Take(ctx,w,report) = X.Stale);
+  ASSERT(X.Unbind(ctx,binding) = X.Ok); ASSERT(X.Close(ctx) = X.Ok);
+  ASSERT(S.FromHost(E.Close(set)) = IO.Ok);
+  ASSERT(S.FromHost(N.Close(a)) = IO.Ok); ASSERT(S.FromHost(N.Close(b)) = IO.Ok)
+END Structured;
+
+(* A new cookie, and the host registration stays as it is. *)
+PROCEDURE Renewed(endpoint: STRING);
+VAR a,b: N.Handle; set: E.Handle; w: W.Watch; report: W.Report;
+    l: X.Limits; root: X.Scope; binding: X.Binding; event: X.Event; step: X.Step; key,flags: INTEGER;
+BEGIN
+  Pair(a,b,endpoint);
+  l.tasks := 0; l.depth := 1; l.scopes := 1; l.bindings := 1; l.operations := 1;
+  ASSERT(X.Open(ctx,l,root) = X.Ok); ASSERT(X.Bind(ctx,binding) = X.Ok);
+  ASSERT(S.FromHost(E.Create(set)) = IO.Ok);
+  ASSERT(W.StartOn(ctx,binding,root,set,b,0,W.Read,9,X.Never,w,event) = X.Ok);
+  ASSERT(W.Reissue(ctx,w,9,0) = X.Invalid); ASSERT(W.Reissue(ctx,w,10,0) = X.Ok);
+  ASSERT(W.Check(ctx,w,9,0) = X.Stale); (* reissued *)
+  ASSERT(W.Check(ctx,w,10,0) = X.Ok);
+  Send(a,1); ASSERT(S.FromHost(E.Wait(set,2000,key,flags)) = IO.Ok); ASSERT(key = 9);
+  ASSERT(W.Finish(ctx,w,0,X.Succeeded,0) = X.Ok); ASSERT(W.Take(ctx,w,report) = X.Ok);
+  ASSERT(S.FromHost(E.Remove(set,b)) = IO.Ok);
+  ASSERT(X.Shutdown(ctx) = X.Ok); ASSERT(X.Unbind(ctx,binding) = X.Ok);
+  WHILE ~X.Joined(ctx,root) DO ASSERT(X.Next(ctx,0,8,step) = X.Pending) END;
+  ASSERT(X.Close(ctx) = X.Ok); ASSERT(S.FromHost(E.Close(set)) = IO.Ok);
+  ASSERT(S.FromHost(N.Close(a)) = IO.Ok); ASSERT(S.FromHost(N.Close(b)) = IO.Ok)
+END Renewed;
+
+
 PROCEDURE main(): INTEGER;
 VAR port: INTEGER;
 BEGIN
@@ -141,7 +373,9 @@ BEGIN
   ASSERT(S.FromHost(N.Listen(listener,"127.0.0.1:0",8)) = IO.Ok);
   ASSERT(S.FromHost(N.Port(listener,port)) = IO.Ok);
   ASSERT(A.Open(foreign, 2) = A.Ok);
-  Ownership;
+  Ownership; Retained("127.0.0.1:" + Number(port)); Forms("127.0.0.1:" + Number(port));
+  Typed("127.0.0.1:" + Number(port));
+  Structured("127.0.0.1:" + Number(port)); Renewed("127.0.0.1:" + Number(port));
   Run("127.0.0.1:" + Number(port));
   ASSERT(S.FromHost(N.Close(listener)) = IO.Ok);
   ASSERT((T.Pending(poll) = 0) & (A.Active(rt) = 0));

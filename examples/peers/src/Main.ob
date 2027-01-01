@@ -1,0 +1,353 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+(* Four TCP sessions on one caller-driven runtime. Each sends one framed request
+   and reads one framed reply. Three complete while the fourth is stuck in the
+   middle of its reply. The stuck one is cancelled in the first round and expires
+   in the second. Its slot is then reused, and nothing that belonged to the old
+   session can touch the new one.
+
+   The far end is module Peer: this same program, started as a worker process on
+   the same driver. All sockets are real loopback sockets on ephemeral ports. The
+   payload is synthetic. Nothing here authenticates or encrypts anything. *)
+IMPORT Peer, A := Async.Structured, D := AsyncIO.Driver, T := AsyncIO.Watches, W := Workers.Pool,
+       TCP := Net.TCP, IP := Net.IP, IO, F := IO.Directories, C := IO.Console,
+       Binary, Process, Text, Time, Host;
+
+CONST
+  Sessions = 4; Control = 4; Worker = 5;          (* source labels, 0..3 are sessions *)
+  Connecting = 0; Sending = 1; Receiving = 2; Draining = 3; Probing = 4;
+  Cap = 1000000000;                               (* longest single wait, not a time limit *)
+  Patience = 50000000;                            (* the deadline of the second round *)
+TYPE
+  Session = RECORD
+    source: D.Source; stream: TCP.Stream; link: D.Connection;
+    scope: A.Scope; watch: D.Watch; event: A.Event; task: A.Task;
+    op,phase,sent,got,short,cookie: INTEGER;
+    awaiting,done: BOOLEAN; result: A.Result;
+    hold,noticed: BOOLEAN;                        (* leave the next readiness unread *)
+    out,in: ARRAY Peer.Frame OF BYTE
+  END;
+VAR
+  clock: Time.Clock; ctx: A.Context; root: A.Scope; d: D.Driver; s: D.State; job: D.Job;
+  sessions: ARRAY Sessions OF Session;
+  listener: TCP.Listener; control: TCP.Stream; controlSource: D.Source; controlLink: D.Connection;
+  remote: IP.Endpoint;
+  heard,opened: INTEGER; stopping: BOOLEAN;
+
+PROCEDURE Print(text: STRING);
+BEGIN ASSERT(C.PrintLine(text) = IO.Ok) END Print;
+
+(* What the wire must carry in place i of the request. *)
+PROCEDURE Fill(VAR x: Session; seed: INTEGER);
+VAR i,pos: INTEGER;
+BEGIN
+  ASSERT(Binary.WriteU32BE(x.out,pos,Peer.Body)); x.out[Peer.Head] := x.op;
+  FOR i := Peer.Head+1 TO Peer.Frame-1 DO x.out[i] := (31*i+17*seed) MOD 251 END
+END Fill;
+
+PROCEDURE Start(label,op: INTEGER);
+VAR x: Session; none: W.Config; rc: INTEGER;
+BEGIN
+  INC(opened); x.op := op; Fill(x,opened);
+  ASSERT(D.Register(d,ctx,label,none,x.source) = D.Ok);
+  rc := TCP.Connect(x.stream,remote);
+  IF rc = IO.Ok THEN x.phase := Sending ELSE ASSERT(rc = IO.WouldBlock) END;
+  ASSERT(D.AttachStream(d,ctx,x.source,x.stream,T.Write,x.link) = D.Ok);
+  ASSERT(A.Fork(ctx,root,A.Never,x.scope) = A.Ok);
+  ASSERT(D.WatchOn(d,ctx,x.link,x.scope,T.Write,A.Never,x.watch,x.event) = D.Ok);
+  ASSERT(A.Spawn(ctx,root,label,A.Never,x.task) = A.Ok);
+  sessions[label] := x
+END Start;
+
+PROCEDURE Settle(VAR x: Session; outcome,reason: INTEGER);
+BEGIN ASSERT(D.FinishWatch(d,ctx,x.watch,Host.Monotonic(),outcome,reason) = D.Ok) END Settle;
+
+PROCEDURE Turn(VAR x: Session; phase,interest: INTEGER);
+BEGIN
+  x.phase := phase; ASSERT(D.ChangeWatch(d,ctx,x.watch,interest,Host.Monotonic()) = D.Ok)
+END Turn;
+
+PROCEDURE Send(VAR x: Session);
+VAR n,status: INTEGER;
+BEGIN
+  ASSERT(D.WriteSome(d,ctx,x.watch,x.cookie,Host.Monotonic(),
+                     WINDOW(x.out,x.sent,Peer.Frame-x.sent),n,status) = D.Ok);
+  ASSERT((status = IO.Ok) OR (status = IO.WouldBlock)); INC(x.sent,n);
+  IF x.sent = Peer.Frame THEN Turn(x,Receiving,T.Read) ELSE INC(x.short) END
+END Send;
+
+PROCEDURE Receive(VAR x: Session);
+VAR i,n,status,size,pos,length: INTEGER;
+BEGIN
+  (* The first read ends inside the length on purpose. *)
+  IF x.got = 0 THEN size := Peer.Head-1 ELSE size := Peer.Frame-x.got END;
+  ASSERT(D.ReadSome(d,ctx,x.watch,x.cookie,Host.Monotonic(),WINDOW(x.in,x.got,size),n,status) = D.Ok);
+  ASSERT((status = IO.Ok) OR (status = IO.WouldBlock));
+  FOR i := x.got TO x.got+n-1 DO
+    IF i >= Peer.Head THEN ASSERT(x.in[i] = 255-x.out[i]) END (* every byte once *)
+  END;
+  IF (x.got < Peer.Head) & (x.got+n >= Peer.Head) THEN
+    ASSERT(Binary.ReadU32BE(x.in,pos,length) & (length = Peer.Body))
+  END;
+  INC(x.got,n);
+  IF x.got = Peer.Frame THEN
+    IF x.op = Peer.Bye THEN x.phase := Draining ELSE Settle(x,A.Succeeded,x.got) END
+  END
+END Receive;
+
+(* Exactly one attempt for each readiness notice. *)
+PROCEDURE Progress(VAR x: Session);
+VAR n,status: INTEGER; one: ARRAY 1 OF BYTE;
+BEGIN
+  x.cookie := s.cookie;
+  IF x.hold THEN x.noticed := TRUE
+  ELSIF x.phase = Connecting THEN
+    ASSERT(D.CheckWatch(d,ctx,x.watch,x.cookie,Host.Monotonic()) = D.Ok);
+    status := TCP.Finish(x.stream);
+    IF status = IO.Ok THEN x.phase := Sending ELSE ASSERT(status = IO.WouldBlock) END
+  ELSIF x.phase = Sending THEN Send(x)
+  ELSIF x.phase = Receiving THEN Receive(x)
+  ELSIF x.phase = Draining THEN
+    ASSERT(D.ReadSome(d,ctx,x.watch,x.cookie,Host.Monotonic(),one,n,status) = D.Ok);
+    ASSERT((n = 0) & ((status = IO.End) OR (status = IO.WouldBlock)));
+    IF status = IO.End THEN Turn(x,Probing,T.Write) END
+  ELSE
+    (* The first bytes after the peer has gone are accepted locally. The refusal
+       comes with a later write, so keep going until it is reported. *)
+    ASSERT(D.WriteSome(d,ctx,x.watch,x.cookie,Host.Monotonic(),one,n,status) = D.Ok);
+    IF (status # IO.Ok) & (status # IO.WouldBlock) THEN
+      ASSERT((status = IO.Closed) & (n = 0)); (* peer gone *)
+      Settle(x,A.Failed,status)
+    END
+  END
+END Progress;
+
+(* A session's task waits for its watch and collects each result once. *)
+PROCEDURE Step(step: A.Step);
+VAR report: T.Report; again: A.Result; label: INTEGER;
+BEGIN
+  label := step.label;
+  IF ~sessions[label].awaiting THEN
+    sessions[label].awaiting := TRUE;
+    ASSERT(A.Await(ctx,step.task,sessions[label].event,A.Never,label) = A.Ok)
+  ELSE
+    ASSERT(D.TakeWatch(d,ctx,sessions[label].watch,report) = D.Ok);
+    ASSERT(D.TakeWatch(d,ctx,sessions[label].watch,report) = D.Stale); (* watch once *)
+    ASSERT(report.cleanup = IO.Ok);
+    ASSERT(A.Finish(ctx,step.task,report.result.outcome,report.result.reason) = A.Ok);
+    ASSERT(A.TakeTask(ctx,step.task,sessions[label].result) = A.Ok);
+    ASSERT(A.TakeTask(ctx,step.task,again) = A.Stale); (* task once *)
+    ASSERT(~sessions[label].done); sessions[label].done := TRUE
+  END
+END Step;
+
+(* One turn of the runtime: at most one wait, one notice or one task step. *)
+PROCEDURE Pump(cap: INTEGER);
+VAR rc: INTEGER; step: A.Step; p: W.Progress;
+BEGIN
+  heard := 0; rc := D.Turn(d,ctx,clock,cap,step,s);
+  IF rc = D.Ok THEN Step(step)
+  ELSIF (rc = D.Ready) & (s.cookie # 0) THEN
+    IF s.label = Control THEN heard := s.cookie ELSE Progress(sessions[s.label]) END
+  ELSE ASSERT((rc = D.Ready) OR (rc = D.Pending)) END;
+  ASSERT(D.Status(d,ctx,job,p) = D.Ok); ASSERT(stopping OR ~p.finished) (* peer alive *)
+END Pump;
+
+PROCEDURE Await(first,last: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := first TO last DO WHILE ~sessions[i].done DO Pump(Cap) END END END Await;
+
+(* Fill dst from the control connection while the sessions keep running. *)
+PROCEDURE Hear(VAR dst: ARRAY OF BYTE);
+VAR h: D.Watch; e: A.Event; report: T.Report; used,n,status: INTEGER;
+BEGIN
+  ASSERT(D.WatchOn(d,ctx,controlLink,root,T.Read,A.Never,h,e) = D.Ok);
+  WHILE used < LEN(dst) DO
+    REPEAT Pump(Cap) UNTIL heard # 0;
+    ASSERT(D.ReadSome(d,ctx,h,heard,Host.Monotonic(),WINDOW(dst,used,LEN(dst)-used),n,status) = D.Ok);
+    ASSERT((status = IO.Ok) OR (status = IO.WouldBlock)); INC(used,n)
+  END;
+  ASSERT(D.FinishWatch(d,ctx,h,Host.Monotonic(),A.Succeeded,used) = D.Ok);
+  ASSERT(D.TakeWatch(d,ctx,h,report) = D.Ok)
+END Hear;
+
+(* The peer acts on the code and then echoes it. *)
+PROCEDURE Command(code: INTEGER);
+VAR one: ARRAY 1 OF BYTE; n: INTEGER;
+BEGIN
+  one[0] := code; ASSERT((TCP.WriteSome(control,one,0,1,n) = IO.Ok) & (n = 1));
+  Hear(one); ASSERT(one[0] = code)
+END Command;
+
+(* Give everything back. The slot is then free for another session. *)
+PROCEDURE Finish(label: INTEGER);
+BEGIN
+  ASSERT(A.Seal(ctx,sessions[label].scope) = A.Ok);
+  WHILE ~A.Joined(ctx,sessions[label].scope) DO Pump(0) END;
+  ASSERT(A.ReleaseScope(ctx,sessions[label].scope) = A.Ok);
+  ASSERT(D.DetachSocket(d,ctx,sessions[label].link) = D.Ok);
+  ASSERT(TCP.Close(sessions[label].stream) = IO.Ok);
+  ASSERT(D.Retire(d,ctx,sessions[label].source) = D.Ok)
+END Finish;
+
+PROCEDURE Expect(label,outcome,reason,got: INTEGER);
+BEGIN
+  ASSERT(sessions[label].result.outcome = outcome); (* outcome *)
+  ASSERT((outcome = A.Cancelled) OR (outcome = A.TimedOut) OR (sessions[label].result.reason = reason));
+  ASSERT((sessions[label].got = got) & (sessions[label].sent = Peer.Frame) & (sessions[label].short > 0))
+END Expect;
+
+(* Three sessions finish while session 0 holds half a reply. *)
+PROCEDURE Others();
+VAR i: INTEGER;
+BEGIN
+  Start(0,Peer.Stall); FOR i := 1 TO Sessions-1 DO Start(i,Peer.Echo) END;
+  Await(1,Sessions-1); WHILE sessions[0].got < Peer.Half DO Pump(Cap) END;
+  ASSERT(~sessions[0].done & (sessions[0].got = Peer.Half));
+  FOR i := 1 TO Sessions-1 DO Expect(i,A.Succeeded,Peer.Frame,Peer.Frame); Finish(i) END;
+  Print("three sessions completed, one holds "+Text.FromInt(Peer.Half)+" of "+Text.FromInt(Peer.Frame)+" bytes");
+  Start(1,Peer.Bye); Await(1,1);
+  Expect(1,A.Failed,IO.Closed,Peer.Frame); Finish(1);
+  Print("send after the peer closed: refused")
+END Others;
+
+(* Readiness is delivered and still unread when the scope is cancelled. *)
+PROCEDURE Cancel();
+VAR n,status: INTEGER; one: ARRAY 1 OF BYTE;
+BEGIN
+  sessions[0].hold := TRUE; Command(Peer.Release);
+  WHILE ~sessions[0].noticed DO Pump(Cap) END;
+  ASSERT(D.CheckWatch(d,ctx,sessions[0].watch,sessions[0].cookie,Host.Monotonic()) = D.Ok);
+  ASSERT(A.CancelScope(ctx,sessions[0].scope) = A.Ok);
+  status := 77; n := 78;
+  ASSERT(D.ReadSome(d,ctx,sessions[0].watch,sessions[0].cookie,Host.Monotonic(),one,n,status) = A.Cancelled);
+  ASSERT((n = 0) & (status = 77) & (one[0] = 0)); (* no effect after cancel *)
+  Await(0,0); Expect(0,A.Cancelled,0,Peer.Half); Print("stalled session: cancelled")
+END Cancel;
+
+(* The peer sends more only after the session has expired. *)
+PROCEDURE Expire();
+VAR due: INTEGER;
+BEGIN
+  due := Host.Monotonic()+Patience;
+  ASSERT(D.RescheduleWatch(d,ctx,sessions[0].watch,due,Host.Monotonic()) = D.Ok);
+  ASSERT(D.Inspect(d,ctx,Host.Monotonic(),s) = D.Ok);
+  ASSERT((s.armed = 1) & (s.nextDeadline = due)); (* deadline *)
+  Await(0,0); ASSERT(Host.Monotonic() >= due);
+  Expect(0,A.TimedOut,0,Peer.Half); Print("stalled session: timed out");
+  Command(Peer.Release)
+END Expire;
+
+(* Bytes for the stopped session are waiting in its socket. The driver drops the
+   registration on their first notice, and no other notice may follow. *)
+PROCEDURE Replace();
+VAR before,cookie,n,status: INTEGER; watch: D.Watch; source: D.Source; report: T.Report; one: ARRAY 1 OF BYTE;
+BEGIN
+  WHILE s.registered > 1 DO Pump(Cap) END;
+  before := s.stale; Pump(0);
+  ASSERT((s.stale = before) & (s.registered = 1)); (* left behind *)
+  watch := sessions[0].watch; cookie := sessions[0].cookie; source := sessions[0].source;
+  Finish(0); Start(0,Peer.Echo);
+  ASSERT(D.CheckWatch(d,ctx,sessions[0].watch,cookie,Host.Monotonic()) = D.Stale); (* late *)
+  ASSERT(D.CheckWatch(d,ctx,watch,cookie,Host.Monotonic()) = D.Stale); (* old watch *)
+  n := 78; status := 77;
+  ASSERT(D.ReadSome(d,ctx,sessions[0].watch,cookie,Host.Monotonic(),one,n,status) = D.Stale);
+  ASSERT((n = 0) & (status = 77));
+  ASSERT(D.TakeWatch(d,ctx,watch,report) = D.Stale); ASSERT(D.PostSource(d,ctx,source) = D.Stale);
+  ASSERT((sessions[0].got = 0) & ~sessions[0].done);
+  Await(0,0); Expect(0,A.Succeeded,Peer.Frame,Peer.Frame); Finish(0);
+  Print("reused slot: completed, late readiness refused")
+END Replace;
+
+(* Start the peer. It connects back and sends the port of its own listener. *)
+PROCEDURE Launch();
+VAR local: IP.Endpoint; config: W.Config; source: D.Source; h: D.Watch; e: A.Event;
+    report: T.Report; none: ARRAY 1 OF BYTE; port,pos,rc: INTEGER; in: ARRAY Peer.Head OF BYTE; host: IP.Address;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0",local)); ASSERT(TCP.Listen(listener,local,1) = IO.Ok);
+  ASSERT(TCP.Port(listener,port) = IO.Ok);
+  ASSERT(IP.Parse("127.0.0.1",host) & IP.MakeEndpoint(host,port,local));
+  config.program := "/proc/self/exe"; config.argument := IP.FormatEndpoint(local);
+  config.parallelism := 1; config.requestLimit := 1; config.replyLimit := Peer.Report;
+  config.bytes := 1+Peer.Report; config.grace := Cap;
+  ASSERT(D.Register(d,ctx,Worker,config,source) = D.Ok);
+  ASSERT(D.Submit(d,ctx,Worker,root,none,0,0,Peer.Report,0,A.Never,job) = D.Ok);
+  config.parallelism := 0; ASSERT(D.Register(d,ctx,Control,config,controlSource) = D.Ok);
+  ASSERT(D.AttachListener(d,ctx,controlSource,listener,controlLink) = D.Ok);
+  ASSERT(D.WatchOn(d,ctx,controlLink,root,T.Read,A.Never,h,e) = D.Ok);
+  REPEAT
+    REPEAT Pump(Cap) UNTIL heard # 0;
+    ASSERT(D.CheckWatch(d,ctx,h,heard,Host.Monotonic()) = D.Ok); rc := TCP.Accept(listener,control)
+  UNTIL rc # IO.WouldBlock;
+  ASSERT(rc = IO.Ok);
+  ASSERT(D.FinishWatch(d,ctx,h,Host.Monotonic(),A.Succeeded,0) = D.Ok);
+  ASSERT(D.TakeWatch(d,ctx,h,report) = D.Ok); ASSERT(D.DetachSocket(d,ctx,controlLink) = D.Ok);
+  ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  ASSERT(D.AttachStream(d,ctx,controlSource,control,T.Read,controlLink) = D.Ok);
+  Hear(in); ASSERT(Binary.ReadU32BE(in,pos,port) & IP.MakeEndpoint(host,port,remote))
+END Launch;
+
+(* The peer's own count of what arrived has to agree with what was sent. *)
+PROCEDURE Collect();
+VAR p: W.Progress; receipt: W.Receipt; tally: ARRAY Peer.Report OF BYTE; pos,links,frames,bytes: INTEGER;
+BEGIN
+  stopping := TRUE; Command(Peer.Quit);
+  REPEAT Pump(Cap); ASSERT(D.Status(d,ctx,job,p) = D.Ok) UNTIL p.finished;
+  ASSERT(D.TakeJob(d,ctx,job,tally,0,LEN(tally),receipt) = D.Ok);
+  ASSERT(D.TakeJob(d,ctx,job,tally,0,LEN(tally),receipt) = D.Stale); (* job once *)
+  ASSERT((receipt.outcome = W.Ok) & (receipt.status = 0) & (receipt.received = LEN(tally)));
+  ASSERT(Binary.ReadU32BE(tally,pos,links) & Binary.ReadU32BE(tally,pos,frames) & Binary.ReadU32BE(tally,pos,bytes));
+  ASSERT((links = opened) & (frames = opened) & (bytes = opened*Peer.Frame)); (* tally *)
+  Print("peer received "+Text.FromInt(frames)+" frames, "+Text.FromInt(bytes)+" bytes")
+END Collect;
+
+(* Every open descriptor of this process, the one doing the reading included. *)
+PROCEDURE Descriptors(): INTEGER;
+VAR c: F.Cursor; e: F.Entry; n: INTEGER;
+BEGIN
+  ASSERT(F.Open(c,"/proc/self/fd") = IO.Ok); WHILE F.Next(c,e) DO INC(n) END;
+  ASSERT(F.Status(c) = IO.End); ASSERT(F.Close(c) = IO.Ok)
+RETURN n END Descriptors;
+
+PROCEDURE Shutdown();
+VAR rc: INTEGER; step: A.Step;
+BEGIN
+  ASSERT(D.DetachSocket(d,ctx,controlLink) = D.Ok); ASSERT(TCP.Close(control) = IO.Ok);
+  ASSERT(D.Retire(d,ctx,controlSource) = D.Ok);
+  ASSERT(D.Inspect(d,ctx,Host.Monotonic(),s) = D.Ok);
+  ASSERT((s.armed = 0) & (s.nextDeadline = A.Never)); (* no timer *)
+  ASSERT((s.connections = 0) & (s.registered = 0) & (s.adds = s.removes)); (* no registration *)
+  ASSERT((s.watches = 0) & (s.operations = 0) & (s.tasks = 0) & (s.scopes = 1) & (s.retained = 0));
+  ASSERT((s.children = 0) & (s.pipes = 0) & (s.workerBytes = 0) & (s.reaped = 1)); (* no job *)
+  ASSERT(D.Shutdown(d,ctx,Host.Monotonic()) = D.Ok);
+  REPEAT rc := D.Turn(d,ctx,clock,0,step,s) UNTIL rc # D.Pending;
+  ASSERT(rc = D.Drained);
+  ASSERT(D.Close(d,ctx,Host.Monotonic()) = D.Ok); ASSERT(A.Close(ctx) = A.Ok)
+END Shutdown;
+
+PROCEDURE Run();
+VAR limits: A.Limits; config: D.Config; before: INTEGER;
+BEGIN
+  before := Descriptors();
+  (* The root scope and one for each session. One watch for each session, the
+     control watch and the worker job. *)
+  limits.scopes := 1+Sessions; limits.depth := 2; limits.bindings := 1;
+  limits.operations := Sessions+2; limits.tasks := Sessions;
+  config.sources := Sessions+2; config.maintenance := 8; config.visits := 2; config.bytes := 1+Peer.Report;
+  ASSERT(A.Open(ctx,limits,root) = A.Ok); ASSERT(D.Open(d,ctx,config) = D.Ok);
+  Launch();
+  Others(); Cancel(); Replace();
+  Others(); Expire(); Replace();
+  Collect(); Shutdown();
+  ASSERT(Descriptors() = before); (* no socket *)
+  Print("nothing left open")
+END Run;
+
+PROCEDURE main(): INTEGER;
+VAR address: STRING; rc: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 0 THEN Run()
+  ELSE ASSERT(Process.Argument(0,address) = Process.Ok); rc := Peer.Run(address) END
+RETURN rc END main;
+END Main.

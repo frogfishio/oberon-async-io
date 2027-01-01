@@ -1,0 +1,116 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE AsyncIO.Sockets;
+IMPORT E := Host.Events, N := Host.Net, TCP := Net.TCP, S := Net.Status, IO;
+
+CONST
+  (** Readiness interests. *)
+  Read* = 1; Write* = 2;
+  Raw = 0; Stream = 1; Listener = 2;
+TYPE
+  (** One borrowed member of a wait set: a Host.Net handle, a Net.TCP stream or
+      a Net.TCP listener. The caller keeps the original and closes it. *)
+  Socket* = RECORD
+    form: INTEGER; raw: N.Handle; stream: TCP.Stream; listener: TCP.Listener
+  END;
+
+(** Borrow a Host.Net handle of any kind. *)
+PROCEDURE OfHandle*(handle: N.Handle; VAR s: Socket);
+VAR x: Socket;
+BEGIN x.raw := handle; s := x END OfHandle;
+
+(** Borrow a connected or pending stream. *)
+PROCEDURE OfStream*(stream: TCP.Stream; VAR s: Socket);
+VAR x: Socket;
+BEGIN x.form := Stream; x.stream := stream; s := x END OfStream;
+
+(** Borrow a listener. *)
+PROCEDURE OfListener*(listener: TCP.Listener; VAR s: Socket);
+VAR x: Socket;
+BEGIN x.form := Listener; x.listener := listener; s := x END OfListener;
+
+(** A typed listener becomes readable only. Anything else takes either interest. *)
+PROCEDURE Accepts*(s: Socket; interest: INTEGER): BOOLEAN;
+RETURN (interest = Read) OR ((interest = Write) & (s.form # Listener)) END Accepts;
+
+(** Add the socket to a wait set. *)
+PROCEDURE Join*(VAR set: E.Handle; VAR s: Socket; interest,cookie: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~Accepts(s,interest) THEN rc := IO.InvalidRange
+  ELSIF s.form = Stream THEN rc := TCP.Watch(set,s.stream,interest,cookie)
+  ELSIF s.form = Listener THEN rc := TCP.WatchListener(set,s.listener,cookie)
+  ELSE rc := S.FromHost(E.Add(set,s.raw,interest,cookie)) END
+RETURN rc END Join;
+
+(** Replace the interest and cookie of a member in one step. A typed listener has
+    a single interest and Net.TCP offers no modification for it, so it refuses. *)
+PROCEDURE Change*(VAR set: E.Handle; VAR s: Socket; interest,cookie: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF (s.form = Listener) OR ~Accepts(s,interest) THEN rc := IO.InvalidRange
+  ELSIF s.form = Stream THEN rc := TCP.Modify(set,s.stream,interest,cookie)
+  ELSE rc := S.FromHost(E.Modify(set,s.raw,interest,cookie)) END
+RETURN rc END Change;
+
+(** Remove the socket from a wait set. *)
+PROCEDURE Leave*(VAR set: E.Handle; VAR s: Socket): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF s.form = Stream THEN rc := TCP.Unwatch(set,s.stream)
+  ELSIF s.form = Listener THEN rc := TCP.UnwatchListener(set,s.listener)
+  ELSE rc := S.FromHost(E.Remove(set,s.raw)) END
+RETURN rc END Leave;
+
+(** True when a Leave result proves the registration is gone. Closing a socket
+    or its set removes the registration, so IO.Closed is proof as well. *)
+PROCEDURE Gone*(status: INTEGER): BOOLEAN;
+RETURN (status = IO.Ok) OR (status = IO.Closed) END Gone;
+
+(** One nonblocking read into dst. n is the confirmed count, never replayed. *)
+PROCEDURE ReadSome*(VAR s: Socket; VAR dst: ARRAY OF BYTE; VAR n: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF s.form = Listener THEN n := 0; rc := IO.Busy
+  ELSIF s.form = Stream THEN rc := TCP.ReadSome(s.stream,dst,0,LEN(dst),n)
+  ELSE
+    rc := N.ReadSome(s.raw,dst,0,LEN(dst),n);
+    rc := S.Transfer(rc,LEN(dst),TRUE,n)
+  END
+RETURN rc END ReadSome;
+
+(** One nonblocking write from src. n is the confirmed count, never replayed. *)
+PROCEDURE WriteSome*(VAR s: Socket; src: ARRAY OF BYTE; VAR n: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF s.form = Listener THEN n := 0; rc := IO.Busy
+  ELSIF s.form = Stream THEN rc := TCP.WriteSome(s.stream,src,0,LEN(src),n)
+  ELSE
+    rc := N.WriteSome(s.raw,src,0,LEN(src),n);
+    rc := S.Transfer(rc,LEN(src),FALSE,n)
+  END
+RETURN rc END WriteSome;
+
+(** Complete a pending connection. *)
+PROCEDURE Finish*(VAR s: Socket): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF s.form = Listener THEN rc := IO.Busy
+  ELSIF s.form = Stream THEN rc := TCP.Finish(s.stream)
+  ELSE rc := S.FromHost(N.Finish(s.raw)) END
+RETURN rc END Finish;
+
+(** Accept from a borrowed Host.Net listener. *)
+PROCEDURE Accept*(VAR s: Socket; VAR handle: N.Handle): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF s.form = Raw THEN rc := S.FromHost(N.Accept(handle,s.raw)) ELSE rc := IO.InvalidRange END
+RETURN rc END Accept;
+
+(** Accept from a borrowed Net.TCP listener. *)
+PROCEDURE AcceptStream*(VAR s: Socket; VAR stream: TCP.Stream): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF s.form = Listener THEN rc := TCP.Accept(s.listener,stream) ELSE rc := IO.InvalidRange END
+RETURN rc END AcceptStream;
+END AsyncIO.Sockets.

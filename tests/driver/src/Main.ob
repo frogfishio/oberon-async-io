@@ -1,0 +1,722 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT E := Host.Events, K := AsyncIO.Dispatch, V := AsyncIO.WatchDriver, D := AsyncIO.Driver, A := Async.Structured, W := Workers.Pool, Time, Host,
+       T := AsyncIO.Watches, N := Host.Net, TCP := Net.TCP, IP := Net.IP, S := Net.Status, IO;
+VAR d,other: D.Driver; c,foreign: A.Context; root: A.Scope; config: D.Config;
+
+PROCEDURE Init();
+VAR l: A.Limits;
+BEGIN
+  l.scopes := 3; l.depth := 3; l.tasks := 2; l.bindings := 2; l.operations := 4;
+  config.sources := 2; config.maintenance := 2; config.visits := 1; config.bytes := 2;
+  ASSERT(A.Open(c,l,root) = A.Ok)
+END Init;
+
+PROCEDURE Schedule();
+VAR clock: Time.Clock; origin: Time.Timestamp; delta: Time.Duration;
+    s: D.State; step: A.Step; task: A.Task; r: A.Result; scope: A.Scope; event: A.Event;
+    i: INTEGER; cfg: W.Config;
+BEGIN
+  Init(); Time.Simulate(clock,origin);
+  ASSERT(D.OpenSimulated(d,c,config) = D.Ok);
+  ASSERT(D.OpenSimulated(other,c,config) = D.Busy);
+  ASSERT(D.Add(d,c,0,cfg) = D.Ok); ASSERT(D.Add(d,c,1,cfg) = D.Ok);
+  ASSERT(D.Add(d,c,2,cfg) = D.Full);
+  s.label := 99; s.cookie := 88; s.polls := 77;
+  ASSERT(D.Turn(d,foreign,clock,0,step,s) = D.Stale);
+  ASSERT(D.Turn(d,c,clock,-1,step,s) = D.Invalid);
+  ASSERT((s.label = 99) & (s.cookie = 88) & (s.polls = 77)); (* untouched *)
+  ASSERT(D.Turn(d,c,clock,100,step,s) = D.Pending);
+  ASSERT((s.label = 0) & (s.cookie = 0) & (s.sources = 2)); (* clear-state *)
+  ASSERT((s.polls = 0) & (s.waitMillis = 0));
+  ASSERT(A.Fork(c,root,A.Never,scope) = A.Ok);
+  ASSERT(A.JoinEvent(c,scope,event) = A.Ok);
+  ASSERT(A.Spawn(c,root,10,A.Never,task) = A.Ok);
+  ASSERT(D.Post(d,c,0) = D.Ok); ASSERT(D.Post(d,c,1) = D.Ok);
+  ASSERT(D.Turn(d,c,clock,100,step,s) = D.Ready); ASSERT(s.label = 0);
+  ASSERT(D.Post(d,c,0) = D.Ok);
+  ASSERT(D.Turn(d,c,clock,100,step,s) = D.Ok); (* task *)
+  ASSERT(s.running & s.immediate & (s.tasks = 1)); (* observed *)
+  ASSERT(D.PostSource(d,c,s.source) = D.Stale);
+  ASSERT(step.label = 10); ASSERT(D.Turn(d,c,clock,100,step,s) = D.Busy);
+  ASSERT(s.running & s.immediate);
+  ASSERT(A.Await(c,task,event,1,11) = A.Ok);
+  FOR i := 1 TO 20 DO
+    ASSERT(D.Turn(d,c,clock,100,step,s) = D.Ready);
+    ASSERT((s.label = i MOD 2) & (s.waitMillis = 0)); (* rotate *)
+    IF i < 19 THEN ASSERT(D.Post(d,c,s.label) = D.Ok) END
+  END;
+  ASSERT(D.Turn(d,c,clock,100,step,s) = D.Pending);
+  ASSERT(~s.immediate & (s.armed = 1) & (s.nextDeadline = 1));
+  ASSERT(s.waitMillis = 1); (* ceiling *)
+  ASSERT(Time.Nanoseconds(1,delta) & Time.Advance(clock,delta));
+  ASSERT(D.Turn(d,c,clock,0,step,s) = D.Ok); ASSERT(step.cause = A.TimedOut);
+  ASSERT(s.running & (s.armed = 0) & (s.nextDeadline = A.Never));
+  ASSERT(A.Await(c,task,event,A.Never,12) = A.Ok);
+  ASSERT(D.Post(d,c,1) = D.Ok);
+  ASSERT(D.Turn(d,c,clock,100,step,s) = D.Ready);
+  ASSERT((s.label = 1) & ~s.immediate & ~s.running);
+  ASSERT(D.Turn(d,c,clock,100,step,s) = D.Stranded);
+  ASSERT((s.label = 0) & (s.tasks = 1) & (s.waitMillis = 0) & (s.probes = 0));
+  ASSERT(D.PostSource(d,c,s.source) = D.Stale);
+  ASSERT(A.Seal(c,scope) = A.Ok);
+  ASSERT(D.Turn(d,c,clock,100,step,s) = D.Ok); ASSERT(step.label = 12);
+  ASSERT(A.Finish(c,task,A.Succeeded,0) = A.Ok); ASSERT(A.TakeTask(c,task,r) = A.Ok);
+  ASSERT(D.Turn(d,c,clock,0,step,s) = D.Pending);
+  ASSERT(A.ReleaseScope(c,scope) = A.Ok);
+  ASSERT(D.Shutdown(d,c,1) = D.Ok);
+  ASSERT(D.Post(d,c,1) = D.Closed);
+  WHILE D.Turn(d,c,clock,0,step,s) = D.Pending DO END;
+  s.lastVisited := 91; s.cookie := 92; s.probes := 93;
+  ASSERT(D.Inspect(d,c,1,s) = D.Drained);
+  ASSERT(s.draining & (s.lastVisited = 0) & (s.cookie = 0) & (s.probes = 0));
+  ASSERT(D.Turn(d,c,clock,0,step,s) = D.Drained);
+  ASSERT(s.draining & (s.scopes = 1) & (s.tasks = 0) & ~s.immediate);
+  ASSERT(D.Close(d,c,1) = D.Ok); ASSERT(A.Close(c) = A.Ok)
+END Schedule;
+
+PROCEDURE Hosted();
+VAR clock: Time.Clock; cfg: W.Config; socket: N.Handle; h: D.Watch; report: T.Report;
+    s: D.State; step: A.Step; job: D.Job; ev: A.Event; p: W.Progress; receipt: W.Receipt;
+    owner,peer,old: D.Source; prior: D.Job; oldWatch: D.Watch;
+    src,dst: ARRAY 3 OF BYTE; n,rc,key: INTEGER; result: A.Result;
+BEGIN
+  Init(); ASSERT(D.Open(d,c,config) = D.Ok);
+  cfg.program := "/bin/cat"; cfg.argument := "-"; cfg.parallelism := 1;
+  cfg.requestLimit := 3; cfg.replyLimit := 3; cfg.bytes := 6;
+  cfg.grace := -1;
+  ASSERT(D.Add(d,c,7,cfg) = D.Invalid);
+  ASSERT(D.Inspect(d,c,Host.Monotonic(),s) = D.Ok); ASSERT(s.sources = 0);
+  cfg.grace := 1000000;
+  ASSERT(D.Register(d,c,7,cfg,owner) = D.Ok);
+  cfg.parallelism := 0;
+  ASSERT(D.Register(d,c,8,cfg,peer) = D.Ok);
+  ASSERT(D.Submit(d,c,8,root,src,0,3,3,3,A.Never,job) = D.Invalid);
+  ASSERT(D.Inspect(d,c,Host.Monotonic(),s) = D.Ok);
+  ASSERT((s.sources = 2) & (s.operations = 0) & (s.workerBytes = 0));
+  ASSERT(N.Listen(socket,"127.0.0.1:0",1) = 0);
+  ASSERT(D.StartWatch(d,c,8,root,socket,T.Read,A.Never,h,ev) = D.Ok);
+  ASSERT(D.Retire(d,c,peer) = D.Busy);
+  ASSERT(D.CheckWatch(d,c,h,0,Host.Monotonic()) = D.Stale);
+  ASSERT(D.ChangeWatch(d,c,h,T.Read,Host.Monotonic()) = D.Ok);
+  report.result.reason := 77; report.cleanup := 88;
+  ASSERT(D.TakeWatch(d,c,h,report) = D.Pending);
+  ASSERT((report.result.reason = 77) & (report.cleanup = 88));
+  ASSERT(D.FinishWatch(d,c,h,Host.Monotonic(),A.Succeeded,9) = D.Ok);
+  ASSERT(D.Retire(d,c,peer) = D.Busy);
+  ASSERT(D.TakeWatch(d,c,h,report) = D.Ok); ASSERT(report.result.reason = 9);
+  ASSERT(D.TakeWatch(d,c,h,report) = D.Stale);
+  ASSERT((report.result.reason = 9) & (report.cleanup = IO.Ok));
+  old := peer; oldWatch := h;
+  ASSERT(D.PostSource(d,c,peer) = D.Ok);
+  ASSERT(D.Retire(d,c,peer) = D.Ok);
+  ASSERT(D.Register(d,c,8,cfg,peer) = D.Ok);
+  ASSERT(D.PostSource(d,c,old) = D.Stale); (* recycled *)
+  ASSERT(D.Retire(d,c,old) = D.Stale);
+  ASSERT(D.Inspect(d,c,Host.Monotonic(),s) = D.Ok); ASSERT(~s.immediate);
+  ASSERT(D.StartWatch(d,c,8,root,socket,T.Read,A.Never,h,ev) = D.Ok);
+  ASSERT(D.RescheduleWatch(d,c,oldWatch,A.Never,Host.Monotonic()) = D.Stale);
+  key := Host.Monotonic()+10000000000;
+  ASSERT(D.RescheduleWatch(d,c,h,key,Host.Monotonic()) = D.Ok);
+  ASSERT(D.Inspect(d,c,Host.Monotonic(),s) = D.Ok); ASSERT((s.armed = 1) & (s.nextDeadline = key));
+  ASSERT(D.RescheduleWatch(d,c,h,A.Never,Host.Monotonic()) = D.Ok);
+  ASSERT(D.Inspect(d,c,Host.Monotonic(),s) = D.Ok); ASSERT(s.armed = 0);
+  ASSERT(D.FinishWatch(d,c,oldWatch,Host.Monotonic(),A.Succeeded,0) = D.Stale);
+  ASSERT(D.FinishWatch(d,c,h,Host.Monotonic(),A.Succeeded,0) = D.Ok);
+  ASSERT(D.TakeWatch(d,c,h,report) = D.Ok);
+  ASSERT(N.Close(socket) = 0);
+  src[0] := 42;
+  ASSERT(D.Submit(d,c,7,root,src,0,3,3,1,A.Never,job) = D.Ok);
+  ASSERT(D.Retire(d,c,owner) = D.Busy);
+  ASSERT(D.JobEvent(job,ev) = D.Ok); src[0] := 99;
+  REPEAT
+    rc := D.Turn(d,c,clock,10000000,step,s); INC(n); ASSERT(n < 200);
+    ASSERT((rc = D.Pending) OR (rc = D.Ready)); ASSERT(s.polls = n); (* wait *)
+    ASSERT(D.Status(d,c,job,p) = D.Ok);
+    IF p.paused THEN ASSERT(D.Resume(d,c,job,Host.Monotonic()) = D.Ok) END
+  UNTIL p.finished;
+  ASSERT(D.Preview(d,c,job,0,dst) = D.Ok); ASSERT(dst[0] = 42);
+  ASSERT(A.Observe(c,ev,result) = A.Ok); ASSERT(result.outcome = A.Succeeded);
+  ASSERT(D.Retire(d,c,owner) = D.Busy); (* pinned *)
+  dst[0] := 98;
+  ASSERT(D.TakeJob(d,c,job,dst,0,2,receipt) = D.NoSpace); ASSERT(dst[0] = 98);
+  ASSERT(D.TakeJob(d,c,job,dst,0,3,receipt) = D.Ok); ASSERT(dst[0] = 42);
+  ASSERT(D.TakeJob(d,c,job,dst,0,3,receipt) = D.Stale);
+  prior := job; cfg.parallelism := 1;
+  ASSERT(D.Retire(d,c,owner) = D.Ok);
+  ASSERT(D.Register(d,c,7,cfg,owner) = D.Ok);
+  ASSERT(D.Submit(d,c,7,root,src,0,3,3,1,A.Never,job) = D.Ok);
+  ASSERT(D.CancelJob(d,c,prior) = D.Stale);
+  ASSERT(D.CancelJob(d,c,job) = D.Ok);
+  ASSERT(D.Shutdown(d,c,Host.Monotonic()) = D.Ok);
+  ASSERT(D.Close(d,c,Host.Monotonic()) = D.Busy);
+  REPEAT
+    rc := D.Turn(d,c,clock,10000000,step,s); INC(n); ASSERT(n < 300);
+    ASSERT(D.Status(d,c,job,p) = D.Ok)
+  UNTIL p.finished;
+  ASSERT(D.Close(d,c,Host.Monotonic()) = D.Busy); (* retained *)
+  ASSERT(D.TakeJob(d,c,job,dst,0,3,receipt) = D.Ok); ASSERT(receipt.outcome = W.Cancelled);
+  ASSERT(D.Retire(d,c,owner) = D.Ok);
+  REPEAT rc := D.Turn(d,c,clock,0,step,s); INC(n); ASSERT(n < 350) UNTIL rc = D.Drained;
+  ASSERT((s.reaped = 2) & (s.children = 0) & (s.workerBytes = 0));
+  ASSERT(D.Close(d,c,Host.Monotonic()) = D.Ok); ASSERT(A.Close(c) = A.Ok)
+END Hosted;
+
+PROCEDURE Number(n: INTEGER): STRING;
+VAR digits: STRING;
+BEGIN
+  IF n >= 10 THEN digits := Number(n DIV 10) END;
+  digits := digits + STR(CHR(48+n MOD 10))
+RETURN digits END Number;
+
+PROCEDURE Persistent();
+VAR source,otherSource: D.Source; cfg: W.Config; listener,client: N.Handle;
+    link,old: D.Connection; h,prior: D.Watch; ev,priorEvent: A.Event; child: A.Scope;
+    report: T.Report; s: D.State; result: A.Result; clock: Time.Clock; step: A.Step;
+    port,rc,i,key: INTEGER;
+BEGIN
+  Init(); config.sources := 130; ASSERT(D.Open(d,c,config) = D.Ok);
+  (* Route real readiness and cancellation on the second page. *)
+  FOR i := 2 TO 129 DO ASSERT(D.Add(d,c,i,cfg) = D.Ok) END;
+  i := 0;
+  ASSERT(D.Register(d,c,0,cfg,source) = D.Ok);
+  ASSERT(D.Register(d,c,1,cfg,otherSource) = D.Ok);
+  ASSERT(N.Listen(listener,"127.0.0.1:0",2) = 0);
+  ASSERT(N.Port(listener,port) = 0);
+  ASSERT(D.AttachSocket(d,c,source,listener,T.Read,link) = D.Ok);
+  ASSERT(D.AttachSocket(d,c,source,listener,T.Read,link) = D.Busy);
+  ASSERT(D.AttachSocket(d,c,otherSource,listener,T.Read,link) = D.Failed);
+  ASSERT(D.StartWatch(d,c,0,root,listener,T.Read,A.Never,h,ev) = D.Busy);
+  ASSERT(D.Retire(d,c,source) = D.Busy);
+  ASSERT(D.DetachSocket(d,foreign,link) = D.Stale);
+  ASSERT(A.Fork(c,root,A.Never,child) = A.Ok);
+  ASSERT(D.WatchOn(d,c,link,child,T.Read,A.Never,h,ev) = D.Ok); (* reuse-start *)
+  ASSERT(D.WatchOn(d,c,link,child,T.Read,A.Never,h,ev) = D.Busy);
+  rc := S.FromHost(N.Connect(client,"127.0.0.1:"+Number(port)));
+  ASSERT((rc = IO.Ok) OR (rc = IO.WouldBlock));
+  ASSERT(D.Turn(d,c,clock,2000000000,step,s) = D.Ready);
+  key := s.cookie; ASSERT(D.CheckWatch(d,c,h,key,Host.Monotonic()) = D.Ok);
+  ASSERT(D.CheckWatch(d,foreign,h,key,Host.Monotonic()) = D.Stale);
+  ASSERT(D.PostSource(d,foreign,s.source) = D.Stale);
+  prior := h; priorEvent := ev;
+  ASSERT(A.CancelScope(c,child) = A.Ok);
+  ASSERT(D.CheckWatch(d,c,h,key,Host.Monotonic()) = A.Cancelled);
+  REPEAT
+    rc := D.Turn(d,c,clock,0,step,s); INC(i); ASSERT(i < 20)
+  UNTIL rc = D.Ready;
+  ASSERT((s.cookie = 0) & (s.label = 0));
+  ASSERT(D.DetachSocket(d,c,link) = D.Busy);
+  ASSERT(D.TakeWatch(d,c,h,report) = D.Ok); ASSERT(report.result.outcome = A.Cancelled);
+  ASSERT(D.WatchOn(d,c,link,root,T.Read,A.Never,h,ev) = D.Ok);
+  ASSERT(D.TakeWatch(d,c,prior,report) = D.Stale);
+  ASSERT(A.Observe(c,priorEvent,result) = A.Stale);
+  ASSERT(D.CheckWatch(d,c,h,key,Host.Monotonic()) = D.Stale); (* fresh *)
+  ASSERT(D.Turn(d,c,clock,0,step,s) = D.Ready);
+  ASSERT((s.cookie # key) & (s.registered = 1) & (s.adds = 1) & (s.removes = 0) & (s.reused = 2)); (* reuse *)
+  ASSERT(D.CheckWatch(d,c,h,s.cookie,Host.Monotonic()) = D.Ok);
+  (* Complete bounded scope cancellation before checking the driver's FIFO. *)
+  WHILE s.immediate DO
+    ASSERT(D.Turn(d,c,clock,0,step,s) = D.Ready); INC(i); ASSERT(i < 30)
+  END;
+  (* Queue readiness behind an unrelated post and settle before dispatch. *)
+  ASSERT(D.PostSource(d,c,otherSource) = D.Ok); (* other-slot *)
+  ASSERT(D.Turn(d,c,clock,0,step,s) = D.Ready); ASSERT((s.label = 1) & s.immediate);
+  ASSERT(D.FinishWatch(d,c,h,Host.Monotonic(),A.Succeeded,42) = D.Ok);
+  ASSERT(D.TakeWatch(d,c,h,report) = D.Ok); ASSERT(report.result.reason = 42);
+  ASSERT(D.Inspect(d,c,Host.Monotonic(),s) = D.Ok); ASSERT(~s.immediate);
+  (* The unread accept keeps level readiness asserted until parked. *)
+  ASSERT(D.Turn(d,c,clock,0,step,s) = D.Pending);
+  ASSERT((s.registered = 0) & (s.removes = 1) & (s.connections = 1)); (* parked *)
+  ASSERT(D.Turn(d,c,clock,0,step,s) = D.Pending);
+  ASSERT(D.WatchOn(d,c,link,root,T.Read,A.Never,h,ev) = D.Ok);
+  ASSERT(D.Turn(d,c,clock,0,step,s) = D.Ready); ASSERT(s.adds = 2);
+  ASSERT(D.FinishWatch(d,c,h,Host.Monotonic(),A.Succeeded,0) = D.Ok);
+  ASSERT(D.TakeWatch(d,c,h,report) = D.Ok);
+  ASSERT(D.DetachSocket(d,c,link) = D.Ok); old := link;
+  ASSERT(D.AttachSocket(d,c,source,listener,T.Read,link) = D.Ok);
+  ASSERT(D.DetachSocket(d,c,old) = D.Stale); (* oldlink *)
+  ASSERT(D.WatchOn(d,c,old,root,T.Read,A.Never,h,ev) = D.Stale);
+  ASSERT(A.ReleaseScope(c,child) = A.Ok);
+  ASSERT(D.WatchOn(d,c,link,root,T.Read,A.Never,h,ev) = D.Ok);
+  ASSERT(D.Shutdown(d,c,Host.Monotonic()) = D.Ok);
+  ASSERT(D.WatchOn(d,c,link,root,T.Read,A.Never,h,ev) = D.Closed);
+  REPEAT rc := D.Turn(d,c,clock,0,step,s); INC(i); ASSERT(i < 40) UNTIL rc = D.Ready;
+  ASSERT(D.TakeWatch(d,c,h,report) = D.Ok); ASSERT(report.result.outcome = A.Cancelled);
+  ASSERT(D.Close(d,c,Host.Monotonic()) = D.Busy);
+  ASSERT(D.DetachSocket(d,c,link) = D.Ok);
+  ASSERT(D.DetachSocket(d,c,link) = D.Stale);
+  REPEAT rc := D.Turn(d,c,clock,0,step,s); INC(i); ASSERT(i < 60) UNTIL rc = D.Drained;
+  ASSERT((s.connections = 0) & (s.registered = 0) & (s.adds = s.removes));
+  ASSERT(D.Close(d,c,Host.Monotonic()) = D.Ok); ASSERT(A.Close(c) = A.Ok);
+  ASSERT(N.Close(client) = 0); ASSERT(N.Close(listener) = 0)
+END Persistent;
+
+(* Inspect the private adapter seam on an independent dispatcher. *)
+PROCEDURE Index();
+VAR i,rc: INTEGER; core: K.Driver; settings: K.Settings; x,y: K.Link; source,other,fresh: K.Source;
+    clock: Time.Clock; origin: Time.Timestamp; step: A.Step; s: K.State;
+BEGIN
+  Init(); Time.Simulate(clock,origin);
+  ASSERT(K.OpenSimulated(core,c,config) = K.Ok);
+  ASSERT(K.Owner(core,foreign) = K.Stale);
+  ASSERT(K.Register(core,c,5,settings,NIL,source) = K.Ok);
+  x := K.Find(core,5); ASSERT(x # NIL); ASSERT(K.Slot(core,x.slot) = x);
+  ASSERT(x.jobs = NIL); ASSERT(K.Keys(core,x,2) = 1); ASSERT(K.Keys(core,x,1) = 5);
+  ASSERT(K.Register(core,c,-5,settings,NIL,other) = K.Ok);
+  y := K.Find(core,-5); ASSERT((y # NIL) & (y # x));
+  x.posted := TRUE; K.Queue(core,x); K.Update(x);
+  ASSERT(K.Turn(core,c,clock,0,step,s,NIL) = K.Ready);
+  ASSERT((s.label = 5) & (s.children = 0) & (s.pipes = 0));
+  ASSERT(K.Find(core,5) = x); ASSERT(K.Slot(core,x.slot) = x);
+  ASSERT(K.Find(core,-5) = y); (* other-label *)
+  ASSERT(K.Slot(core,y.slot) = y);
+  ASSERT(K.PostSource(core,foreign,s.source) = K.Stale);
+  ASSERT(K.Retire(core,c,source,NIL) = K.Ok); ASSERT(K.Find(core,5) = NIL);
+  ASSERT(K.Register(core,c,5,settings,NIL,fresh) = K.Ok);
+  ASSERT(K.PostSource(core,c,fresh) = K.Ok);
+  ASSERT(K.Turn(core,c,clock,0,step,s,NIL) = K.Ready);
+  ASSERT(K.PostSource(core,c,source) = K.Stale);
+  ASSERT(K.Retire(core,c,source,NIL) = K.Stale);
+  ASSERT(K.PostSource(core,c,other) = K.Ok);
+  ASSERT(K.Turn(core,c,clock,0,step,s,NIL) = K.Ready); ASSERT(s.label = -5);
+  ASSERT(K.Shutdown(core,c,0) = K.Ok);
+  REPEAT rc := K.Turn(core,c,clock,0,step,s,NIL); INC(i); ASSERT(i <= 8) UNTIL rc # K.Pending;
+  ASSERT(rc = K.Drained);
+  ASSERT(K.Close(core,c,0,NIL) = K.Ok); ASSERT(A.Close(c) = A.Ok)
+END Index;
+
+PROCEDURE WatchOnly();
+VAR i,rc: INTEGER; owner: V.Driver; first,next: V.Source; s: V.State; step: A.Step;
+    clock: Time.Clock; origin: Time.Timestamp;
+BEGIN
+  Init(); Time.Simulate(clock,origin);
+  ASSERT(V.OpenSimulated(owner,c,config) = V.Ok);
+  ASSERT(V.Register(owner,c,7,first) = V.Ok);
+  ASSERT(V.PostSource(owner,c,first) = V.Ok);
+  ASSERT(V.Retire(owner,c,first) = V.Ok);
+  ASSERT(V.Register(owner,c,7,next) = V.Ok);
+  ASSERT(V.PostSource(owner,c,first) = V.Stale);
+  ASSERT(V.Turn(owner,c,clock,0,step,s) = V.Pending);
+  ASSERT(V.Add(owner,c,8) = V.Ok);
+  ASSERT(V.PostSource(owner,c,next) = V.Ok);
+  ASSERT(V.Turn(owner,c,clock,0,step,s) = V.Ready);
+  ASSERT((s.label = 7) & (s.workerBytes = 0) & (s.workers = 0));
+  ASSERT(V.Shutdown(owner,c,0) = V.Ok);
+  REPEAT rc := V.Turn(owner,c,clock,0,step,s); INC(i); ASSERT(i <= 8) UNTIL rc # V.Pending;
+  ASSERT(rc = V.Drained);
+  ASSERT(V.Close(owner,c,0) = V.Ok); ASSERT(A.Close(c) = A.Ok)
+END WatchOnly;
+
+(* Keep the listener readable. Replay the retired registration's key
+   through the real wait set after its slot and page have been reused. *)
+PROCEDURE Late();
+VAR core: K.Driver; settings: K.Settings; source: K.Source; h: K.Watch;
+    listener,client: N.Handle; ev: A.Event; report: T.Report;
+    step: A.Step; s: K.State; clock: Time.Clock; port,rc,key: INTEGER;
+BEGIN
+  Init(); ASSERT(K.Open(core,c,config) = K.Ok);
+  ASSERT(N.Listen(listener,"127.0.0.1:0",1) = 0); ASSERT(N.Port(listener,port) = 0);
+  ASSERT(K.Register(core,c,9,settings,NIL,source) = K.Ok);
+  ASSERT(K.StartWatch(core,c,9,root,listener,T.Read,A.Never,h,ev) = K.Ok);
+  rc := S.FromHost(N.Connect(client,"127.0.0.1:"+Number(port)));
+  ASSERT((rc = IO.Ok) OR (rc = IO.WouldBlock));
+  ASSERT(K.Turn(core,c,clock,2000000000,step,s,NIL) = K.Ready); key := s.cookie;
+  ASSERT(K.FinishWatch(core,c,h,Host.Monotonic(),A.Succeeded,0) = K.Ok);
+  ASSERT(K.TakeWatch(core,c,h,report) = K.Ok);
+  ASSERT(K.Retire(core,c,source,NIL) = K.Ok);
+  ASSERT(K.Register(core,c,9,settings,NIL,source) = K.Ok);
+  ASSERT(K.StartWatch(core,c,9,root,listener,T.Read,A.Never,h,ev) = K.Ok);
+  ASSERT(E.Modify(core.set,listener,T.Read,key) = 0);
+  rc := K.Turn(core,c,clock,2000000000,step,s,NIL);
+  ASSERT((rc = K.Pending) & (s.stale = 1) & (s.cookie = 0)); (* late-event *)
+  ASSERT(K.CheckWatch(core,c,h,key,Host.Monotonic()) = K.Stale);
+  ASSERT(E.Modify(core.set,listener,T.Read,key+config.sources) = 0);
+  ASSERT(K.Turn(core,c,clock,2000000000,step,s,NIL) = K.Ready);
+  ASSERT((s.label = 9) & (s.cookie = key+config.sources) & (s.stale = 1));
+  ASSERT(K.FinishWatch(core,c,h,Host.Monotonic(),A.Succeeded,42) = K.Ok);
+  ASSERT(K.TakeWatch(core,c,h,report) = K.Ok); ASSERT(report.result.reason = 42);
+  ASSERT(K.Shutdown(core,c,Host.Monotonic()) = K.Ok);
+  REPEAT rc := K.Turn(core,c,clock,0,step,s,NIL) UNTIL rc # K.Pending;
+  ASSERT(rc = K.Drained); ASSERT(K.Close(core,c,Host.Monotonic(),NIL) = K.Ok);
+  ASSERT(A.Close(c) = A.Ok); ASSERT(N.Close(client) = 0); ASSERT(N.Close(listener) = 0)
+END Late;
+
+PROCEDURE Directory();
+VAR i,rc,key: INTEGER; core: K.Driver; settings: K.Settings; x: K.Link;
+    old,next: K.Source; clock: Time.Clock; origin: Time.Timestamp; step: A.Step; s: K.State;
+BEGIN
+  Init(); Time.Simulate(clock,origin); config.sources := 100000;
+  ASSERT(K.OpenSimulated(core,c,config) = K.Ok);
+  ASSERT(K.Slot(core,0) = NIL); ASSERT(K.Slot(core,1) = NIL);
+  FOR i := 1 TO 16385 DO ASSERT(K.Register(core,c,i,settings,NIL,old) = K.Ok) END;
+  ASSERT(K.Slot(core,128) = K.Find(core,128));
+  ASSERT(K.Slot(core,129) = K.Find(core,129));
+  ASSERT(K.Slot(core,16384) = K.Find(core,16384));
+  x := K.Find(core,16385); ASSERT(x # NIL);
+  ASSERT(K.Slot(core,16385) = x); (* route-group *)
+  ASSERT(K.Slot(core,16386) = NIL); ASSERT(K.Slot(core,100001) = NIL);
+  key := K.Keys(core,x,1); ASSERT(key = 16385);
+  ASSERT(K.Retire(core,c,old,NIL) = K.Ok);
+  ASSERT(K.Slot(core,16385) = NIL);
+  ASSERT(K.Register(core,c,16385,settings,NIL,next) = K.Ok);
+  x := K.Find(core,16385); ASSERT(K.Slot(core,16385) = x);
+  ASSERT(K.Keys(core,x,1) = key+config.sources); (* route-generation *)
+  ASSERT(K.PostSource(core,c,old) = K.Stale);
+  ASSERT(K.PostSource(core,foreign,next) = K.Stale);
+  ASSERT(K.PostSource(core,c,next) = K.Ok);
+  ASSERT(K.Turn(core,c,clock,0,step,s,NIL) = K.Ready); ASSERT(s.label = 16385);
+  ASSERT(K.Retire(core,c,next,NIL) = K.Ok); ASSERT(K.Slot(core,16385) = NIL);
+  ASSERT(K.Shutdown(core,c,0) = K.Ok);
+  REPEAT rc := K.Turn(core,c,clock,0,step,s,NIL) UNTIL rc # K.Pending;
+  ASSERT(rc = K.Drained);
+  ASSERT(K.Close(core,c,0,NIL) = K.Ok); ASSERT(A.Close(c) = A.Ok)
+END Directory;
+
+(* One normal delivery plus bounded extra detached watches. *)
+PROCEDURE Batch();
+VAR owner: V.Driver; links: ARRAY 4 OF V.Source; sockets: ARRAY 4 OF N.Handle;
+    watches: ARRAY 4 OF V.Watch; old: V.Watch; stale: V.Source;
+    extra: ARRAY 4 OF V.Completion; one: ARRAY 1 OF V.Completion;
+    s: V.State; step: A.Step; clock: Time.Clock; task: A.Task; child: A.Scope;
+    event: A.Event; result: A.Result; report: T.Report; i,n,rc,k: INTEGER;
+BEGIN
+  Init(); config.sources := 4; config.maintenance := 3;
+  ASSERT(V.Open(owner,c,config) = V.Ok);
+  FOR i := 0 TO 3 DO
+    ASSERT(N.Listen(sockets[i],"127.0.0.1:0",1) = 0);
+    ASSERT(V.Register(owner,c,i,links[i]) = V.Ok);
+    ASSERT(V.StartWatch(owner,c,i,root,sockets[i],T.Read,0,watches[i],event) = V.Ok)
+  END;
+  n := 77; s.label := 66; extra[2].label := 55;
+  ASSERT(V.TurnBatch(owner,foreign,clock,0,step,s,extra,n) = V.Stale);
+  ASSERT(V.TurnBatch(owner,c,clock,-1,step,s,extra,n) = V.Invalid);
+  ASSERT((n = 77) & (s.label = 66) & (extra[2].label = 55));
+  ASSERT(A.Spawn(c,root,42,A.Never,task) = A.Ok);
+  ASSERT(V.TurnBatch(owner,c,clock,0,step,s,extra,n) = V.Ready);
+  ASSERT((s.label = 0) & (n = 2) & (extra[2].label = 55)); (* batch-limit *)
+  ASSERT((s.retained = 3) & (s.watches = 1) & (s.polls = 1) & s.immediate);
+  ASSERT(V.TakeWatch(owner,c,watches[0],report) = V.Ok);
+  ASSERT(report.result.outcome = A.TimedOut);
+  FOR i := 0 TO 1 DO
+    ASSERT(extra[i].label = i+1);
+    ASSERT(V.TakeWatch(owner,c,extra[i].watch,report) = V.Ok); (* batch-id *)
+    ASSERT(report.result.outcome = A.TimedOut);
+    ASSERT(V.TakeWatch(owner,c,watches[i+1],report) = V.Stale)
+  END;
+  old := extra[0].watch; stale := extra[0].source;
+  ASSERT(V.TurnBatch(owner,c,clock,0,step,s,extra,n) = V.Ok);
+  ASSERT((n = 0) & (step.label = 42) & (s.polls = 2));
+  ASSERT(A.Finish(c,task,A.Succeeded,0) = A.Ok); ASSERT(A.TakeTask(c,task,result) = A.Ok);
+  ASSERT(V.TurnBatch(owner,c,clock,0,step,s,extra,n) = V.Ready);
+  ASSERT((s.label = 3) & (n = 0));
+  ASSERT(V.TakeWatch(owner,c,watches[3],report) = V.Ok);
+  ASSERT(report.result.outcome = A.TimedOut);
+  ASSERT(V.Retire(owner,c,stale) = V.Ok);
+  ASSERT(V.Register(owner,c,1,links[1]) = V.Ok);
+  ASSERT(V.PostSource(owner,c,stale) = V.Stale);
+  ASSERT(A.Fork(c,root,A.Never,child) = A.Ok);
+  FOR i := 0 TO 3 DO
+    ASSERT(V.StartWatch(owner,c,i,child,sockets[i],T.Read,A.Never,watches[i],event) = V.Ok)
+  END;
+  ASSERT(V.TakeWatch(owner,c,old,report) = V.Stale);
+  ASSERT(A.CancelScope(c,child) = A.Ok);
+  FOR i := 0 TO 3 DO
+    ASSERT(V.RescheduleWatch(owner,c,watches[i],A.Never,Host.Monotonic()) = A.Cancelled)
+  END;
+  (* Local posts ahead of completions are never consumed as extras. *)
+  ASSERT(V.PostSource(owner,c,links[0]) = V.Ok);
+  ASSERT(V.PostSource(owner,c,links[1]) = V.Ok);
+  ASSERT(V.TurnBatch(owner,c,clock,0,step,s,one,n) = V.Ready);
+  ASSERT((s.label = 0) & (n = 0)); (* batch-post *)
+  ASSERT(V.TakeWatch(owner,c,watches[0],report) = V.Ok);
+  ASSERT(report.result.outcome = A.Cancelled);
+  ASSERT(V.TurnBatch(owner,c,clock,0,step,s,one,n) = V.Ready);
+  ASSERT((s.label = 1) & (n = 1) & (one[0].label = 2));
+  ASSERT(V.TakeWatch(owner,c,watches[1],report) = V.Ok);
+  ASSERT(report.result.outcome = A.Cancelled);
+  ASSERT(V.TakeWatch(owner,c,one[0].watch,report) = V.Ok);
+  ASSERT(report.result.outcome = A.Cancelled);
+  ASSERT(V.Shutdown(owner,c,Host.Monotonic()) = V.Ok);
+  ASSERT(V.TurnBatch(owner,c,clock,0,step,s,one,n) = V.Ready);
+  ASSERT((s.label = 3) & (n = 0));
+  ASSERT(V.TakeWatch(owner,c,watches[3],report) = V.Ok);
+  ASSERT(report.result.outcome = A.Cancelled);
+  WHILE ~A.Joined(c,child) DO
+    ASSERT(V.TurnBatch(owner,c,clock,0,step,s,extra,n) = V.Pending);
+    INC(k); ASSERT(k < 12)
+  END;
+  ASSERT(A.ReleaseScope(c,child) = A.Ok);
+  REPEAT rc := V.TurnBatch(owner,c,clock,0,step,s,extra,n); INC(k); ASSERT(k < 20) UNTIL rc # V.Pending;
+  ASSERT((rc = V.Drained) & (n = 0) & (s.retained = 0) & (s.watches = 0));
+  ASSERT(V.Close(owner,c,Host.Monotonic()) = V.Ok); ASSERT(A.Close(c) = A.Ok);
+  FOR i := 0 TO 3 DO ASSERT(N.Close(sockets[i]) = 0) END
+END Batch;
+
+(* More than one settlement chunk, a one-shot cleanup barrier and
+   fresh incarnations on the same persistent registrations. *)
+PROCEDURE MixedStops();
+CONST Count = 13; Barrier = 10;
+VAR owner: V.Driver; links: ARRAY Count OF V.Source; sockets: ARRAY Count OF N.Handle;
+    peers: ARRAY Count OF V.Connection; watches: ARRAY Count OF V.Watch;
+    extra: ARRAY Count OF V.Completion; old: V.Watch; l: A.Limits;
+    s: V.State; step: A.Step; clock: Time.Clock; child: A.Scope;
+    event: A.Event; report: T.Report; round,i,n,rc,k: INTEGER;
+BEGIN
+  l.scopes := 2; l.depth := 2; l.tasks := 1; l.bindings := 1; l.operations := Count;
+  ASSERT(A.Open(c,l,root) = A.Ok);
+  config.sources := Count; config.maintenance := Count; config.visits := 1; config.bytes := 2;
+  ASSERT(V.Open(owner,c,config) = V.Ok);
+  FOR i := 0 TO Count-1 DO
+    ASSERT(N.Listen(sockets[i],"127.0.0.1:0",1) = 0);
+    ASSERT(V.Register(owner,c,i,links[i]) = V.Ok);
+    IF i # Barrier THEN ASSERT(V.AttachSocket(owner,c,links[i],sockets[i],T.Read,peers[i]) = V.Ok) END
+  END;
+  FOR round := 1 TO 2 DO
+    ASSERT(A.Fork(c,root,A.Never,child) = A.Ok);
+    FOR i := 0 TO Count-1 DO
+      IF i = Barrier THEN
+        ASSERT(V.StartWatch(owner,c,i,child,sockets[i],T.Read,A.Never,watches[i],event) = V.Ok)
+      ELSE ASSERT(V.WatchOn(owner,c,peers[i],child,T.Read,A.Never,watches[i],event) = V.Ok) END
+    END;
+    IF round = 2 THEN ASSERT(V.TakeWatch(owner,c,old,report) = V.Stale) END;
+    ASSERT(A.CancelScope(c,child) = A.Ok);
+    FOR i := 0 TO Count-1 DO
+      ASSERT(V.RescheduleWatch(owner,c,watches[i],A.Never,Host.Monotonic()) = A.Cancelled)
+    END;
+    ASSERT(V.TurnBatch(owner,c,clock,0,step,s,extra,n) = V.Ready);
+    ASSERT((s.label = 0) & (n = Count-1) & (s.watches = 0) & (s.retained = Count)); (* local-count *)
+    ASSERT((s.registered = Count-1) & (s.removes = 0));
+    ASSERT(V.TakeWatch(owner,c,watches[0],report) = V.Ok);
+    ASSERT(report.result.outcome = A.Cancelled);
+    FOR i := 1 TO Count-1 DO
+      ASSERT(extra[i-1].label = i);
+      ASSERT(V.TakeWatch(owner,c,extra[i-1].watch,report) = V.Ok);
+      ASSERT(report.result.outcome = A.Cancelled);
+      ASSERT(V.TakeWatch(owner,c,watches[i],report) = V.Stale)
+    END;
+    old := extra[0].watch;
+    WHILE ~A.Joined(c,child) DO
+      ASSERT(V.TurnBatch(owner,c,clock,0,step,s,extra,n) = V.Pending);
+      INC(k); ASSERT((k < 30) & (n = 0))
+    END;
+    ASSERT(A.ReleaseScope(c,child) = A.Ok)
+  END;
+  FOR i := 0 TO Count-1 DO
+    IF i # Barrier THEN ASSERT(V.DetachSocket(owner,c,peers[i]) = V.Ok) END;
+    ASSERT(N.Close(sockets[i]) = 0)
+  END;
+  ASSERT(V.Shutdown(owner,c,Host.Monotonic()) = V.Ok);
+  REPEAT rc := V.TurnBatch(owner,c,clock,0,step,s,extra,n); INC(k); ASSERT(k < 40) UNTIL rc # V.Pending;
+  ASSERT((rc = V.Drained) & (s.retained = 0) & (s.registered = 0));
+  ASSERT(V.Close(owner,c,Host.Monotonic()) = V.Ok); ASSERT(A.Close(c) = A.Ok)
+END MixedStops;
+
+PROCEDURE Renewal();
+VAR owner: V.Driver; source: V.Source; link,bad: V.Connection; h,old: V.Watch;
+    listener,client: N.Handle; ev,prior: A.Event; report: T.Report; r: A.Result;
+    s: V.State; step: A.Step; clock: Time.Clock; port,rc,key,i,k: INTEGER;
+BEGIN
+  Init(); ASSERT(V.Open(owner,c,config) = V.Ok);
+  ASSERT(N.Listen(listener,"127.0.0.1:0",1) = 0); ASSERT(N.Port(listener,port) = 0);
+  ASSERT(V.Register(owner,c,9,source) = V.Ok);
+  ASSERT(V.AttachSocket(owner,c,source,listener,T.Read,link) = V.Ok);
+  ASSERT(V.WatchOn(owner,c,link,root,T.Read,A.Never,h,ev) = V.Ok);
+  rc := S.FromHost(N.Connect(client,"127.0.0.1:"+Number(port)));
+  ASSERT((rc = IO.Ok) OR (rc = IO.WouldBlock));
+  FOR i := 1 TO 3 DO
+    ASSERT(V.Turn(owner,c,clock,2000000000,step,s) = V.Ready);
+    key := s.cookie; ASSERT(V.CheckWatch(owner,c,h,key,Host.Monotonic()) = V.Ok);
+    old := h; prior := ev; report.result.reason := 77;
+    ASSERT(V.RenewTimeout(owner,c,link,root,A.Never,h,ev,report) = V.Pending);
+    ASSERT(V.RescheduleWatch(owner,c,h,0,Host.Monotonic()) = V.Ok);
+    ASSERT(V.CheckWatch(owner,c,h,key,Host.Monotonic()) = A.TimedOut);
+    ASSERT(V.Turn(owner,c,clock,0,step,s) = V.Ready);
+    ASSERT((s.cookie = 0) & (s.watches = 0) & (s.retained = 1));
+    ASSERT(V.RenewTimeout(owner,foreign,link,root,A.Never,h,ev,report) = V.Stale);
+    ASSERT(V.RenewTimeout(owner,c,bad,root,A.Never,h,ev,report) = V.Stale);
+    ASSERT(V.RenewTimeout(owner,c,link,root,-2,h,ev,report) = V.Invalid);
+    ASSERT((report.result.reason = 77) & (A.Observe(c,ev,r) = A.Ok));
+    ASSERT(V.RenewTimeout(owner,c,link,root,A.Never,h,ev,report) = V.Ok);
+    ASSERT((report.result.outcome = A.TimedOut) & (report.cleanup = IO.Ok));
+    ASSERT(A.Observe(c,prior,r) = A.Stale);
+    ASSERT(V.TakeWatch(owner,c,old,report) = V.Stale); (* renew-watch *)
+    ASSERT(V.RenewTimeout(owner,c,link,root,A.Never,old,prior,report) = V.Stale);
+    ASSERT(V.CheckWatch(owner,c,h,key,Host.Monotonic()) = V.Stale); (* renew-cookie *)
+    ASSERT(V.Inspect(owner,c,Host.Monotonic(),s) = V.Ok);
+    ASSERT((s.adds = 1) & (s.removes = 0) & (s.registered = 1) & (s.reused = i+1));
+    ASSERT((s.retained = 0) & (s.watches = 1) & (s.operations = 1))
+  END;
+  ASSERT(V.Shutdown(owner,c,Host.Monotonic()) = V.Ok);
+  REPEAT rc := V.Turn(owner,c,clock,0,step,s); INC(k); ASSERT(k < 12) UNTIL rc = V.Ready;
+  ASSERT(V.RenewTimeout(owner,c,link,root,A.Never,h,ev,report) = V.Closed);
+  ASSERT(V.TakeWatch(owner,c,h,report) = V.Ok); ASSERT(report.result.outcome = A.Cancelled);
+  ASSERT(V.DetachSocket(owner,c,link) = V.Ok);
+  REPEAT rc := V.Turn(owner,c,clock,0,step,s); INC(k); ASSERT(k < 24) UNTIL rc # V.Pending;
+  ASSERT(rc = V.Drained);
+  ASSERT(V.Close(owner,c,Host.Monotonic()) = V.Ok); ASSERT(A.Close(c) = A.Ok);
+  ASSERT(N.Close(client) = 0); ASSERT(N.Close(listener) = 0)
+END Renewal;
+
+PROCEDURE BatchRenewal();
+CONST Count = 12;
+VAR owner: V.Driver; links: ARRAY Count OF V.Source; sockets: ARRAY Count OF N.Handle;
+    peers: ARRAY Count OF V.Connection; watches: ARRAY Count OF V.Watch;
+    events: ARRAY Count OF A.Event; extra: ARRAY Count OF V.Completion;
+    rows: ARRAY 13 OF V.Renewal; swap: V.Renewal; l: A.Limits;
+    s: V.State; step: A.Step; clock: Time.Clock; child: A.Scope;
+    task: A.Task; r: A.Result; report: T.Report; i,n,k,rc: INTEGER;
+BEGIN
+  l.scopes := 2; l.depth := 2; l.tasks := 1; l.bindings := 1; l.operations := Count;
+  ASSERT(A.Open(c,l,root) = A.Ok); ASSERT(A.Fork(c,root,A.Never,child) = A.Ok);
+  config.sources := Count; config.maintenance := Count; config.visits := 1; config.bytes := 2;
+  ASSERT(V.Open(owner,c,config) = V.Ok);
+  FOR i := 0 TO Count-1 DO
+    ASSERT(N.Listen(sockets[i],"127.0.0.1:0",1) = 0);
+    ASSERT(V.Register(owner,c,i,links[i]) = V.Ok);
+    ASSERT(V.AttachSocket(owner,c,links[i],sockets[i],T.Read,peers[i]) = V.Ok);
+    rows[i].scope := root;
+    IF i = 2 THEN rows[i].scope := child END;
+    ASSERT(V.WatchOn(owner,c,peers[i],rows[i].scope,T.Read,0,watches[i],events[i]) = V.Ok);
+    rows[i].connection := peers[i]; rows[i].deadline := A.Never;
+    rows[i].watch := watches[i]; rows[i].event := events[i];
+    rows[i].report.result.reason := 77; rows[i].status := 88
+  END;
+  ASSERT(A.Spawn(c,root,42,A.Never,task) = A.Ok);
+  ASSERT(V.TurnBatch(owner,c,clock,0,step,s,extra,n) = V.Ready);
+  ASSERT((s.label = 0) & (n = Count-1) & (s.retained = Count));
+  swap := rows[0];
+  FOR i := 0 TO n-1 DO
+    ASSERT(extra[i].label = i+1);
+    rows[i] := rows[i+1]; rows[i].watch := extra[i].watch
+  END;
+  rows[n] := swap; rows[Count].status := 99;
+  ASSERT(A.CancelScope(c,child) = A.Ok);
+  ASSERT(V.RenewBatch(owner,foreign,rows,1) = V.Stale);
+  ASSERT(V.RenewBatch(owner,c,rows,-1) = V.Invalid);
+  ASSERT(V.RenewBatch(owner,c,rows,Count+1) = V.Invalid); (* renew-budget *)
+  ASSERT(V.RenewBatch(owner,c,rows,0) = V.Ok); ASSERT(rows[0].status = 88);
+  rows[2].deadline := -2; rows[3].connection := peers[0];
+  rows[4] := rows[0];
+  swap := rows[5]; rows[5] := rows[6]; rows[6] := swap;
+  ASSERT(V.PostSource(owner,c,links[8]) = V.Ok);
+  ASSERT(V.RenewBatch(owner,c,rows,Count) = V.Ok);
+  ASSERT((rows[0].status = V.Ok) & (rows[1].status = V.Closed));
+  ASSERT((rows[2].status = V.Invalid) & (rows[3].status = V.Stale));
+  ASSERT(rows[4].status = V.Stale); (* renew-duplicate *)
+  ASSERT((rows[5].status = V.Ok) & (rows[6].status = V.Ok)); (* renew-order *)
+  ASSERT((rows[7].status = V.Busy) & (rows[Count].status = 99));
+  ASSERT(rows[Count-1].status = V.Ok); (* renew-tail *)
+  FOR i := 0 TO Count-1 DO
+    IF rows[i].status = V.Ok THEN
+      ASSERT(rows[i].report.result.outcome = A.TimedOut);
+      ASSERT(A.Observe(c,rows[i].event,r) = A.Pending);
+      ASSERT(V.FinishWatch(owner,c,rows[i].watch,Host.Monotonic(),A.Succeeded,i) = V.Ok);
+      ASSERT(V.TakeWatch(owner,c,rows[i].watch,report) = V.Ok);
+      ASSERT((report.result.outcome = A.Succeeded) & (report.result.reason = i));
+      ASSERT(V.TakeWatch(owner,c,rows[i].watch,report) = V.Stale)
+    ELSE ASSERT(rows[i].report.result.reason = 77) END
+  END;
+  ASSERT(A.Observe(c,events[1],r) = A.Stale);
+  ASSERT(V.TakeWatch(owner,c,watches[1],report) = V.Stale);
+  ASSERT(A.Observe(c,rows[2].event,r) = A.Ok);
+  rows[0] := rows[2]; rows[0].deadline := A.Never;
+  ASSERT(V.RenewBatch(owner,c,rows,1) = V.Ok); ASSERT(rows[0].status = V.Ok);
+  ASSERT(V.FinishWatch(owner,c,rows[0].watch,Host.Monotonic(),A.Succeeded,0) = V.Ok);
+  ASSERT(V.TakeWatch(owner,c,rows[0].watch,report) = V.Ok);
+  FOR i := 0 TO Count-1 DO
+    IF (i = 2) OR (i = 4) OR (i = 5) OR (i = 8) THEN
+      ASSERT(V.TakeWatch(owner,c,watches[i],report) = V.Ok);
+      ASSERT(report.result.outcome = A.TimedOut)
+    END
+  END;
+  ASSERT(V.DetachSocket(owner,c,peers[1]) = V.Ok);
+  ASSERT(V.Retire(owner,c,extra[0].source) = V.Ok); (* direct-source *)
+  ASSERT(V.Register(owner,c,1,links[1]) = V.Ok);
+  ASSERT(V.PostSource(owner,c,extra[0].source) = V.Stale);
+  ASSERT(V.TakeWatch(owner,c,extra[0].watch,report) = V.Stale);
+  rows[0] := rows[4];
+  ASSERT(V.RenewBatch(owner,c,rows,1) = V.Ok); ASSERT(rows[0].status = V.Stale);
+  ASSERT(V.Turn(owner,c,clock,0,step,s) = V.Ok);
+  ASSERT((step.label = 42) & (s.polls = 2) & (s.retained = 0) & (s.watches = 0));
+  ASSERT(A.Finish(c,task,A.Succeeded,0) = A.Ok); ASSERT(A.TakeTask(c,task,r) = A.Ok);
+  ASSERT(V.Turn(owner,c,clock,0,step,s) = V.Ready); ASSERT(s.label = 8);
+  WHILE ~A.Joined(c,child) DO
+    ASSERT(V.Turn(owner,c,clock,0,step,s) = V.Pending);
+    INC(k); ASSERT(k < 24)
+  END;
+  ASSERT(A.ReleaseScope(c,child) = A.Ok);
+  FOR i := 0 TO Count-1 DO
+    IF i # 1 THEN ASSERT(V.DetachSocket(owner,c,peers[i]) = V.Ok) END;
+    ASSERT(N.Close(sockets[i]) = 0)
+  END;
+  ASSERT(V.Shutdown(owner,c,Host.Monotonic()) = V.Ok);
+  ASSERT(V.RenewBatch(owner,c,rows,1) = V.Closed);
+  REPEAT rc := V.Turn(owner,c,clock,0,step,s); INC(k); ASSERT(k < 40) UNTIL rc # V.Pending;
+  ASSERT(rc = V.Drained); ASSERT(V.Close(owner,c,Host.Monotonic()) = V.Ok);
+  ASSERT(A.Close(c) = A.Ok)
+END BatchRenewal;
+
+(* Net.TCP values and one guarded transfer for each notice. *)
+PROCEDURE Typed();
+VAR owner: V.Driver; own,far: V.Source; server: TCP.Listener; a,b: TCP.Stream; local: IP.Endpoint;
+    link,back: V.Connection; h,g: V.Watch; ev: A.Event; report: T.Report; s: V.State; step: A.Step;
+    clock: Time.Clock; out,in: ARRAY 4 OF BYTE; none: ARRAY 1 OF BYTE; n,status,key,changes,rc: INTEGER; connecting: BOOLEAN;
+  PROCEDURE Notice(label: INTEGER);
+  BEGIN
+    REPEAT rc := V.Turn(owner,c,clock,2000000000,step,s); ASSERT((rc = V.Pending) OR (rc = V.Ready)) UNTIL s.cookie # 0;
+    ASSERT(s.label = label)
+  END Notice;
+BEGIN
+  Init(); ASSERT(V.Open(owner,c,config) = V.Ok);
+  ASSERT(V.Register(owner,c,1,own) = V.Ok); ASSERT(V.Register(owner,c,2,far) = V.Ok);
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0",local)); ASSERT(TCP.Listen(server,local,1) = IO.Ok);
+  ASSERT(TCP.Port(server,n) = IO.Ok); ASSERT(IP.ParseEndpoint("127.0.0.1:"+Number(n),local));
+  ASSERT(V.AttachListener(owner,c,own,server,link) = V.Ok);
+  ASSERT(V.WatchOn(owner,c,link,root,T.Write,A.Never,h,ev) = V.Invalid); (* listener reads *)
+  ASSERT(V.Inspect(owner,c,Host.Monotonic(),s) = V.Ok); ASSERT((s.operations = 0) & (s.registered = 1));
+  ASSERT(V.WatchOn(owner,c,link,root,T.Read,A.Never,h,ev) = V.Ok);
+  ASSERT(V.ChangeWatch(owner,c,h,T.Write,Host.Monotonic()) = V.Invalid);
+  rc := TCP.Connect(a,local); ASSERT((rc = IO.Ok) OR (rc = IO.WouldBlock));
+  connecting := rc = IO.WouldBlock; Notice(1); key := s.cookie; changes := s.changes;
+  ASSERT(V.ChangeWatch(owner,c,h,T.Read,Host.Monotonic()) = V.Ok);
+  ASSERT(V.CheckWatch(owner,c,h,key,Host.Monotonic()) = V.Stale); (* reissued *)
+  Notice(1); ASSERT((s.cookie # key) & (s.changes = changes)); (* no host change *)
+  ASSERT(V.ReadSome(owner,c,h,s.cookie,Host.Monotonic(),in,n,status) = V.Ok);
+  ASSERT((status = IO.Busy) & (n = 0));
+  ASSERT(TCP.Accept(server,b) = IO.Ok); IF connecting THEN ASSERT(TCP.Finish(a) = IO.Ok) END;
+  ASSERT(V.FinishWatch(owner,c,h,Host.Monotonic(),A.Succeeded,0) = V.Ok);
+  ASSERT(V.TakeWatch(owner,c,h,report) = V.Ok); ASSERT(V.DetachSocket(owner,c,link) = V.Ok);
+  ASSERT(TCP.CloseListener(server) = IO.Ok);
+  ASSERT(V.AttachStream(owner,c,own,a,T.Write,link) = V.Ok);
+  ASSERT(V.AttachStream(owner,c,far,b,T.Read,back) = V.Ok);
+  ASSERT(V.WatchOn(owner,c,link,root,T.Write,A.Never,h,ev) = V.Ok);
+  ASSERT(V.WatchOn(owner,c,back,root,T.Read,A.Never,g,ev) = V.Ok);
+  Notice(1); FOR n := 0 TO 3 DO out[n] := n+1 END; n := 78; status := 77;
+  ASSERT(V.WriteSome(owner,c,h,s.cookie+1,Host.Monotonic(),out,n,status) = V.Stale); (* refused write *)
+  ASSERT(V.WriteSome(owner,c,h,s.cookie,Host.Monotonic(),WINDOW(out,0,0),n,status) = V.Invalid);
+  ASSERT(V.WriteSome(owner,foreign,h,s.cookie,Host.Monotonic(),out,n,status) = V.Stale);
+  ASSERT((n = 0) & (status = 77));
+  ASSERT(V.WriteSome(owner,c,h,s.cookie,Host.Monotonic(),WINDOW(out,1,2),n,status) = V.Ok);
+  ASSERT((n = 2) & (status = IO.Ok));
+  ASSERT(V.FinishWatch(owner,c,h,Host.Monotonic(),A.Succeeded,0) = V.Ok);
+  ASSERT(V.TakeWatch(owner,c,h,report) = V.Ok); ASSERT(V.DetachSocket(owner,c,link) = V.Ok);
+  Notice(2); in[0] := 9; in[3] := 9;
+  ASSERT(V.ReadSome(owner,c,g,s.cookie,Host.Monotonic(),none,n,status) = V.Ok); ASSERT((n = 1) & (none[0] = 2));
+  ASSERT(V.ReadSome(owner,c,g,s.cookie,Host.Monotonic(),WINDOW(in,1,2),n,status) = V.Ok);
+  ASSERT((n = 1) & (in[0] = 9) & (in[1] = 3) & (in[2] = 0) & (in[3] = 9)); (* window *)
+  (* Closed too early, the socket has left the wait set by itself. *)
+  ASSERT(TCP.Close(b) = IO.Ok); ASSERT(TCP.Close(a) = IO.Ok);
+  ASSERT(V.FinishWatch(owner,c,g,Host.Monotonic(),A.Succeeded,0) = V.Ok);
+  ASSERT(V.TakeWatch(owner,c,g,report) = V.Ok);
+  ASSERT(V.DetachSocket(owner,c,back) = V.Ok); (* closed first *)
+  ASSERT(V.Shutdown(owner,c,Host.Monotonic()) = V.Ok);
+  REPEAT rc := V.Turn(owner,c,clock,0,step,s) UNTIL rc # V.Pending;
+  ASSERT((rc = V.Drained) & (s.registered = 0) & (s.connections = 0));
+  ASSERT(V.Close(owner,c,Host.Monotonic()) = V.Ok); ASSERT(A.Close(c) = A.Ok)
+END Typed;
+
+PROCEDURE main(): INTEGER;
+BEGIN Schedule(); Hosted(); Persistent(); Index(); WatchOnly(); Batch(); MixedStops(); Renewal(); BatchRenewal(); Directory(); Late(); Typed()
+RETURN 0 END main;
+END Main.

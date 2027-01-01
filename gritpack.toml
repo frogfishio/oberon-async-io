@@ -3,10 +3,14 @@ name = "@oberon/async-io"
 version = "0.1.0"
 dialect = "oberon/07z"
 encoding = "source/utf8"
+keywords = ["oberon", "async", "io"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 description = "Cancellable asynchronous I/O over checked host resources."
-files = ["src/**", "README.md", "FILES.md"]
+files = ["src/**", "README.md", "FILES.md", "LICENSE", "LIMITS.md"]
 
 [dependencies]
 "@oberon/stdlib" = "=1.0.0"
-"@oberon/async" = "0.1.0"
-"@oberon/workers" = "0.1.0"
+"@oberon/async" = "=0.1.0"
+"@oberon/workers" = "=0.1.0"

@@ -1,5 +1,7 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
-IMPORT A := Async, F := AsyncIO.Files, P := Host.Process;
+IMPORT H := Host.Files, A := Async, F := AsyncIO.Files, P := Host.Process;
 
 VAR rt, foreign: A.Runtime; first, second: F.Operation;
     src, dst: ARRAY F.Limit+1 OF BYTE; small: ARRAY 1 OF BYTE;
@@ -26,7 +28,7 @@ BEGIN
   ASSERT((w = 57) & (A.Active(rt) = 0));
   FOR i := 0 TO F.Limit-1 DO src[i] := i MOD 256 END;
   ASSERT(F.Write(first, rt, program, "output", src, F.Limit, w) = A.Ok);
-  ASSERT(F.Poll(first, foreign, 0) = A.Invalid);
+  ASSERT(F.Poll(first, foreign, 0) = A.Invalid); (* owner *)
   ASSERT(F.Active(first) & (A.Status(rt, w) = A.Pending));
   src[0] := 55;
   ASSERT(F.Read(second, rt, program, "missing", r) = A.Ok);
@@ -65,13 +67,23 @@ BEGIN
   ASSERT(A.Shutdown(foreign) = A.Ok);
   ASSERT((A.Active(rt) = 0) & (A.Shutdown(rt) = A.Ok))
 END Client;
+PROCEDURE Large();
+VAR file: H.Handle; i,n,why: INTEGER;
+BEGIN
+  ASSERT(H.OpenTruncate(file,"large") = 0);
+  WHILE i < LEN(src) DO
+    ASSERT(H.WriteSome(file,src,i,LEN(src)-i,n,why) = 0); ASSERT(n > 0); INC(i,n)
+  END;
+  ASSERT(H.Close(file) = 0)
+END Large;
+
 
 PROCEDURE main(): INTEGER;
 VAR program: STRING; code: INTEGER;
 BEGIN
   IF P.ArgCount() = 2 THEN code := F.Serve()
   ELSE
-    ASSERT(P.Arg(0, program) = 0); Client(program)
+    ASSERT(P.Arg(0, program) = 0); Large(); Client(program)
   END
 RETURN code
 END main;

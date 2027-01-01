@@ -1,0 +1,193 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE AsyncIO.Watches;
+IMPORT A := Async.Structured, E := Host.Events, N := Host.Net, K := AsyncIO.Sockets, IO;
+CONST Read* = K.Read; Write* = K.Write;
+TYPE
+  (** Authoritative adapter state. Keep in place until Take. *)
+  Watch* = RECORD
+    set: E.Handle; socket: K.Socket; key, cleanup: INTEGER;
+    producer: A.Producer; event: A.Event; occupied, attached, draining, borrowed: BOOLEAN
+  END;
+  (** Terminal status and the first detach failure, in separate domains. *)
+  Report* = RECORD result*: A.Result; cleanup*: INTEGER END;
+
+(** Reserve before registration. Borrow the set and socket until confirmed detach. *)
+PROCEDURE BeginWatch(VAR ctx: A.Context; b: A.Binding; scope: A.Scope;
+                 VAR set: E.Handle; VAR socket: K.Socket; interest,key,deadline: INTEGER;
+                 VAR w: Watch; VAR event: A.Event; borrowed: BOOLEAN; previous: INTEGER;
+                 target: A.Target; generation: INTEGER): INTEGER;
+VAR x: Watch; rc,err: INTEGER;
+BEGIN
+  IF w.occupied THEN rc := A.Busy
+  ELSIF (key <= 0) OR ~K.Accepts(socket,interest) THEN rc := A.Invalid
+  ELSE
+    rc := A.Reserve(ctx,b,scope,key,deadline,x.producer,x.event);
+    IF rc = A.Ok THEN
+      IF previous = 0 THEN err := K.Join(set,socket,interest,key)
+      ELSIF previous # interest THEN err := K.Change(set,socket,interest,key)
+      ELSE err := IO.Ok END;
+      IF err = IO.Ok THEN x.borrowed := borrowed ELSE
+        ASSERT(A.Rollback(ctx,x.producer) = A.Ok); rc := A.Failed
+      END;
+      IF rc = A.Ok THEN
+        IF target # NIL THEN ASSERT(A.CommitTo(ctx,x.producer,target,generation) = A.Ok)
+        ELSIF borrowed THEN ASSERT(A.CommitLocal(ctx,x.producer) = A.Ok)
+        ELSE ASSERT(A.Commit(ctx,x.producer) = A.Ok) END;
+        x.socket := socket; x.set := set; x.key := key; x.attached := TRUE;
+        x.occupied := TRUE; x.cleanup := IO.Ok; w := x; event := x.event
+      END
+    END
+  END
+RETURN rc END BeginWatch;
+
+(** One-shot ownership. Finish confirms host removal before settlement. *)
+PROCEDURE Start*(VAR ctx: A.Context; b: A.Binding; scope: A.Scope;
+                 VAR set: E.Handle; VAR socket: N.Handle; interest,key,deadline: INTEGER;
+                 VAR w: Watch; VAR event: A.Event): INTEGER;
+VAR s: K.Socket;
+BEGIN K.OfHandle(socket,s)
+RETURN BeginWatch(ctx,b,scope,set,s,interest,key,deadline,w,event,FALSE,0,NIL,0) END Start;
+
+(** The driver owns membership. Previous is zero when parked. *)
+PROCEDURE StartOn*(VAR ctx: A.Context; b: A.Binding; scope: A.Scope;
+                   VAR set: E.Handle; VAR socket: N.Handle; previous,interest,key,deadline: INTEGER;
+                   VAR w: Watch; VAR event: A.Event): INTEGER;
+VAR s: K.Socket;
+BEGIN K.OfHandle(socket,s)
+RETURN BeginWatch(ctx,b,scope,set,s,interest,key,deadline,w,event,TRUE,previous,NIL,0) END StartOn;
+
+(** StartTo for a socket borrowed in any form. *)
+PROCEDURE StartSocket*(VAR ctx: A.Context; b: A.Binding; scope: A.Scope;
+                       VAR set: E.Handle; VAR socket: K.Socket; previous,interest,key,deadline: INTEGER;
+                       VAR w: Watch; VAR event: A.Event; target: A.Target; generation: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF (target = NIL) OR (generation <= 0) THEN rc := A.Invalid
+  ELSE rc := BeginWatch(ctx,b,scope,set,socket,interest,key,deadline,w,event,TRUE,previous,target,generation) END
+RETURN rc END StartSocket;
+
+(** Persistent membership with a borrowed settlement destination. *)
+PROCEDURE StartTo*(VAR ctx: A.Context; b: A.Binding; scope: A.Scope;
+                   VAR set: E.Handle; VAR socket: N.Handle; previous,interest,key,deadline: INTEGER;
+                   VAR w: Watch; VAR event: A.Event; target: A.Target; generation: INTEGER): INTEGER;
+VAR s: K.Socket;
+BEGIN K.OfHandle(socket,s)
+RETURN StartSocket(ctx,b,scope,set,s,previous,interest,key,deadline,w,event,target,generation) END StartTo;
+
+(** Reject a delayed notice before allowing a socket effect. *)
+PROCEDURE Check*(VAR ctx: A.Context; VAR w: Watch; key,now: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~w.attached OR (w.key # key) THEN rc := A.Stale
+  ELSIF w.draining THEN rc := A.Busy
+  ELSE rc := A.Check(ctx,w.producer,now) END
+RETURN rc END Check;
+
+(** Replace or clear a live watch deadline without changing socket interest. *)
+PROCEDURE Reschedule*(VAR ctx: A.Context; VAR w: Watch; deadline,now: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~w.attached THEN rc := A.Stale
+  ELSIF w.draining THEN rc := A.Busy
+  ELSE rc := A.Reschedule(ctx,w.producer,deadline,now) END
+RETURN rc END Reschedule;
+
+(** Change readiness and invalidate the old cookie only after host success. *)
+PROCEDURE Change*(VAR ctx: A.Context; VAR w: Watch; interest,key,now: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF (key <= w.key) OR ~K.Accepts(w.socket,interest) THEN rc := A.Invalid
+  ELSE
+    rc := Check(ctx,w,w.key,now);
+    IF rc = A.Ok THEN
+      IF K.Change(w.set,w.socket,interest,key) = IO.Ok THEN w.key := key
+      ELSE rc := A.Failed END
+    END
+  END
+RETURN rc END Change;
+
+(** Invalidate the old cookie while the wait owner keeps the installed interest.
+    Only for persistent membership, whose host key the owner translates. *)
+PROCEDURE Reissue*(VAR ctx: A.Context; VAR w: Watch; key,now: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~w.borrowed OR (key <= w.key) THEN rc := A.Invalid
+  ELSE rc := Check(ctx,w,w.key,now); IF rc = A.Ok THEN w.key := key END END
+RETURN rc END Reissue;
+
+(** One guarded read. Only Async.Structured.Ok means the socket was tried, with its
+    IO status in status. n is committed progress: ask next for what follows it. *)
+PROCEDURE ReadSome*(VAR ctx: A.Context; VAR w: Watch; key,now: INTEGER;
+                    VAR dst: ARRAY OF BYTE; VAR n,status: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  n := 0;
+  IF LEN(dst) = 0 THEN rc := A.Invalid
+  ELSE rc := Check(ctx,w,key,now); IF rc = A.Ok THEN status := K.ReadSome(w.socket,dst,n) END END
+RETURN rc END ReadSome;
+
+(** One guarded write. After a short transfer send only what follows the first n. *)
+PROCEDURE WriteSome*(VAR ctx: A.Context; VAR w: Watch; key,now: INTEGER;
+                     src: ARRAY OF BYTE; VAR n,status: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  n := 0;
+  IF LEN(src) = 0 THEN rc := A.Invalid
+  ELSE rc := Check(ctx,w,key,now); IF rc = A.Ok THEN status := K.WriteSome(w.socket,src,n) END END
+RETURN rc END WriteSome;
+
+(** Record a local stop only for the persistent watch that produced it. *)
+PROCEDURE Accept*(VAR w: Watch; item: A.Settlement): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~w.attached OR ~w.borrowed OR ~A.Matches(item,w.producer) THEN rc := A.Stale
+  ELSE w.attached := FALSE END
+RETURN rc END Accept;
+
+(** Retry Pending with the same outcome. Never settle an uncertain registration. *)
+PROCEDURE Finish*(VAR ctx: A.Context; VAR w: Watch; now,outcome,reason: INTEGER): INTEGER;
+VAR rc,err: INTEGER;
+BEGIN
+  IF ~w.attached THEN rc := A.Stale
+  ELSIF (outcome < A.Succeeded) OR (outcome > A.Unknown) THEN rc := A.Invalid
+  ELSE
+    rc := A.Check(ctx,w.producer,now);
+    IF (rc = A.Ok) OR (rc = A.Cancelled) OR (rc = A.TimedOut) THEN
+      w.draining := TRUE;
+      IF w.borrowed THEN err := IO.Ok ELSE err := K.Leave(w.set,w.socket) END;
+      IF (err # IO.Ok) & (w.cleanup = IO.Ok) THEN w.cleanup := err END;
+      IF ~K.Gone(err) THEN rc := A.Pending
+      ELSE
+        w.attached := FALSE; rc := A.Settle(ctx,w.producer,outcome,reason);
+        ASSERT(rc = A.Ok)
+      END
+    END
+  END
+RETURN rc END Finish;
+
+(** Renew a detached persistent timeout on the installed interest. *)
+PROCEDURE RenewTimeout*(VAR ctx: A.Context; VAR w: Watch; scope: A.Scope;
+                        key,deadline: INTEGER; VAR event: A.Event; VAR report: Report): INTEGER;
+VAR rc: INTEGER; r: Report;
+BEGIN
+  IF ~w.occupied THEN rc := A.Stale
+  ELSIF ~w.borrowed OR (key <= w.key) THEN rc := A.Invalid
+  ELSIF w.attached THEN rc := A.Pending
+  ELSE
+    rc := A.RenewTimeout(ctx,scope,deadline,w.producer,w.event,r.result);
+    IF rc = A.Ok THEN
+      r.cleanup := w.cleanup; report := r; event := w.event;
+      w.key := key; w.attached := TRUE; w.draining := FALSE; w.cleanup := IO.Ok
+    END
+  END
+RETURN rc END RenewTimeout;
+
+(** Consume a settled watch once. A pending observer still holds its claim. *)
+PROCEDURE Take*(VAR ctx: A.Context; VAR w: Watch; VAR report: Report): INTEGER;
+VAR rc: INTEGER; r: Report; blank: Watch;
+BEGIN
+  rc := A.TakeResult(ctx,w.producer,w.event,r.result);
+  IF rc = A.Ok THEN r.cleanup := w.cleanup; report := r; w := blank END
+RETURN rc END Take;
+END AsyncIO.Watches.

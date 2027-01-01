@@ -1,0 +1,376 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE AsyncIO.Driver;
+IMPORT A := Async.Structured, W := Workers.Pool, T := AsyncIO.Watches,
+       C := AsyncIO.Dispatch, N := Host.Net, TCP := Net.TCP, Time;
+
+CONST
+  Ok* = A.Ok; Pending* = A.Pending; Busy* = A.Busy; Stale* = A.Stale;
+  Full* = A.Full; Invalid* = A.Invalid; Closed* = A.Closed; Exhausted* = A.Exhausted;
+  Failed* = A.Failed; NoSpace* = A.NoSpace;
+  Ready* = 20; Drained* = 21; Stranded* = 22; NoMemory* = 23; TooLarge* = 24;
+  Last = 9223372036854775807;
+TYPE
+  Config* = C.Config;
+  Source* = C.Source;
+  Connection* = C.Connection;
+  Watch* = C.Watch;
+  State* = C.State;
+  (** One wait owner. Never copy a live driver. *)
+  Driver* = RECORD core: C.Driver END;
+  (** A job from exactly one driver session. *)
+  Job* = RECORD id,slot: INTEGER; event: A.Event END;
+  (* Only worker-enabled labels own this extra allocation. *)
+  Registration = RECORD key,revision: INTEGER END;
+  Options = RECORD (C.Settings) config: W.Config END;
+  Supervision = RECORD (C.Provider)
+    children,pipes,bytes,reaped: INTEGER;
+    pool: W.Supervisor; worker: W.Job; producer: A.Producer;
+    nextKey: INTEGER; settled: BOOLEAN;
+    (* One registration per worker endpoint. LIMITS.md#endpoints *)
+    registrations: ARRAY 3 OF Registration
+  END;
+  Supervisor = POINTER TO Supervision;
+  Link = C.Link;
+VAR serial: INTEGER;
+
+PROCEDURE Create(VAR cfg: C.Settings; VAR p: C.Attachment): INTEGER;
+VAR jobs: Supervisor; rc: INTEGER;
+BEGIN
+  NEW(jobs);
+  IF jobs = NIL THEN rc := NoMemory
+  ELSIF W.Open(jobs.pool,cfg(Options).config) # W.Ok THEN FREE(jobs); rc := Invalid
+  ELSE jobs.summary.deadline := A.Never; p := jobs END
+RETURN rc END Create;
+
+PROCEDURE Dispose(p: C.Attachment; now: INTEGER);
+VAR jobs: Supervisor;
+BEGIN
+  jobs := p(Supervisor);
+  ASSERT(W.Shutdown(jobs.pool,now) = W.Ok); ASSERT(W.Close(jobs.pool) = W.Ok);
+  FREE(jobs)
+END Dispose;
+
+PROCEDURE Refresh(VAR d: C.Driver; x: Link; now: INTEGER);
+VAR jobs: Supervisor; w: W.State;
+BEGIN
+  jobs := x.jobs(Supervisor);
+  ASSERT(W.Inspect(jobs.pool,now,w) = W.Ok);
+  INC(d.children,w.children-jobs.children); INC(d.pipes,w.pipes-jobs.pipes);
+  INC(d.bytes,w.bytes-jobs.bytes); INC(d.reaped,w.reaped-jobs.reaped);
+  jobs.children := w.children; jobs.pipes := w.pipes;
+  jobs.bytes := w.bytes; jobs.reaped := w.reaped;
+  jobs.summary.deadline := w.deadline;
+  jobs.summary.immediate := w.immediate; C.Update(x)
+END Refresh;
+
+PROCEDURE Guard(VAR c: A.Context; x: Link; now: INTEGER);
+VAR jobs: Supervisor; rc: INTEGER;
+BEGIN
+  jobs := x.jobs(Supervisor);
+  IF (x.jobs.jobId # 0) & ~jobs.settled THEN
+    rc := A.Check(c,jobs.producer,now);
+    IF (rc = A.Cancelled) OR (rc = A.TimedOut) THEN
+      rc := W.Cancel(jobs.pool,jobs.worker,now); ASSERT((rc = W.Ok) OR (rc = W.Busy))
+    ELSE ASSERT(rc = Ok) END
+  END
+END Guard;
+
+PROCEDURE Complete(VAR d: C.Driver; VAR c: A.Context; x: Link);
+VAR jobs: Supervisor; p: W.Progress; outcome: INTEGER;
+BEGIN
+  jobs := x.jobs(Supervisor);
+  IF (x.jobs.jobId # 0) & ~jobs.settled THEN
+    ASSERT(W.Status(jobs.pool,jobs.worker,p) = W.Ok);
+    IF p.finished THEN
+      IF p.outcome = W.Ok THEN outcome := A.Succeeded
+      ELSIF p.outcome = W.Cancelled THEN outcome := A.Cancelled
+      ELSE outcome := A.Unknown END;
+      ASSERT(A.Settle(c,jobs.producer,outcome,p.status) = Ok);
+      jobs.settled := TRUE; x.posted := TRUE; C.Queue(d,x)
+    END
+  END
+END Complete;
+
+PROCEDURE Service(VAR d: C.Driver; VAR c: A.Context; x: Link; action,key,now: INTEGER);
+VAR jobs: Supervisor; change: W.Change; rc,k: INTEGER;
+BEGIN
+  jobs := x.jobs(Supervisor);
+  IF action = C.Stop THEN Guard(c,x,now); Refresh(d,x,now)
+  ELSIF action = C.VisitSource THEN
+    Guard(c,x,now);
+    ASSERT(W.Advance(jobs.pool,now,1) = W.Ok);
+    IF W.Interest(jobs.pool,change) = W.Ok THEN
+      INC(jobs.nextKey,d.config.sources); rc := W.Apply(jobs.pool,change,d.set,jobs.nextKey);
+      IF rc = W.Ok THEN
+        jobs.registrations[change.endpoint-1].revision := change.revision;
+        jobs.registrations[change.endpoint-1].key := jobs.nextKey
+      ELSE ASSERT(rc = W.Failed) END
+    END;
+    Complete(d,c,x); Refresh(d,x,now)
+  ELSE
+    ASSERT(action = C.Readiness);
+    k := 1;
+    (* Three worker endpoints. LIMITS.md#endpoints *)
+  WHILE (k <= 3) & (key # jobs.registrations[k-1].key) DO INC(k) END;
+    (* Three worker endpoints. LIMITS.md#endpoints *)
+  IF (k > 3) OR (x.jobs.jobId = 0) OR (key <= jobs.jobRoute) THEN INC(d.stale)
+    ELSE
+      INC(d.workers); Guard(c,x,now);
+      (* Each supervisor admits one job. Its cookie range starts above
+         every previous job's keys. Only the revision varies by endpoint. *)
+      change.job := jobs.worker; change.endpoint := k;
+      change.revision := jobs.registrations[k-1].revision;
+      rc := W.Service(jobs.pool,change,now,d.config.bytes);
+      IF rc = W.Stale THEN INC(d.stale)
+      ELSE ASSERT(rc = W.Ok); x.posted := TRUE; C.Queue(d,x); Complete(d,c,x) END;
+      Refresh(d,x,now)
+    END
+  END
+END Service;
+
+PROCEDURE Worker(VAR d: Driver; h: Job): Link;
+VAR x: Link;
+BEGIN
+  x := C.Slot(d.core,h.slot);
+  IF (x # NIL) & ((x.jobs = NIL) OR (h.id = 0) OR (x.jobs.jobId # h.id)) THEN x := NIL END
+RETURN x END Worker;
+
+(** Reserve before spawn. A prefix smaller than count selects a paused dialogue. *)
+PROCEDURE Submit*(VAR d: Driver; VAR c: A.Context; label: INTEGER; scope: A.Scope;
+                  src: ARRAY OF BYTE; start,count,limit,prefix,deadline: INTEGER; VAR h: Job): INTEGER;
+VAR jobs: Supervisor; rc,k,key: INTEGER; x: Link; job: Job;
+BEGIN
+  rc := C.Owner(d.core,c);
+  IF rc = Ok THEN
+    x := C.Find(d.core,label);
+    IF d.core.closing THEN rc := Closed
+    ELSIF (x = NIL) OR (x.jobs = NIL) THEN rc := Invalid
+    ELSIF x.jobs.jobId # 0 THEN rc := Full
+    ELSIF serial = Last THEN rc := Exhausted
+    ELSE
+      jobs := x.jobs(Supervisor);
+      (* Reserved routing keys. LIMITS.md#keys *)
+      key := C.Keys(d.core,x,5);
+      IF key = 0 THEN rc := Exhausted
+      ELSE
+        INC(serial); job.id := serial; job.slot := x.slot;
+        rc := A.Reserve(c,d.core.binding,scope,key,deadline,jobs.producer,job.event)
+      END;
+      IF rc = Ok THEN
+        IF prefix = count THEN k := W.Submit(jobs.pool,src,start,count,limit,jobs.worker)
+        ELSE k := W.SubmitPaused(jobs.pool,src,start,count,limit,prefix,jobs.worker) END;
+        IF k = W.Ok THEN
+          ASSERT(A.Commit(c,jobs.producer) = Ok); x.jobs.jobId := job.id; jobs.nextKey := key;
+          jobs.jobRoute := key; jobs.settled := FALSE; h := job; Refresh(d.core,x,d.core.now)
+        ELSE
+          ASSERT(A.Rollback(c,jobs.producer) = Ok);
+          IF k = W.Invalid THEN rc := Invalid ELSIF k = W.TooLarge THEN rc := TooLarge
+          ELSIF k = W.Full THEN rc := Full ELSIF k = W.NoMemory THEN rc := NoMemory
+          ELSIF k = W.Exhausted THEN rc := Exhausted ELSE rc := Failed END
+        END
+      END
+    END
+  END
+RETURN rc END Submit;
+
+(** Project an observation capability. Await checks liveness. *)
+PROCEDURE JobEvent*(h: Job; VAR event: A.Event): INTEGER;
+VAR rc: INTEGER;
+BEGIN IF h.id = 0 THEN rc := Stale ELSE event := h.event END
+RETURN rc END JobEvent;
+
+(** Expose protocol progress without transferring credit. *)
+PROCEDURE Status*(VAR d: Driver; VAR c: A.Context; h: Job; VAR state: W.Progress): INTEGER;
+VAR jobs: Supervisor; x: Link; rc: INTEGER;
+BEGIN
+  rc := C.Owner(d.core,c);
+  IF rc = Ok THEN
+    x := Worker(d,h);
+    IF x # NIL THEN jobs := x.jobs(Supervisor); END;
+    IF x = NIL THEN rc := Stale
+    ELSE ASSERT(W.Status(jobs.pool,jobs.worker,state) = W.Ok); state.finished := jobs.settled END
+  END
+RETURN rc END Status;
+
+(** Read provisional dialogue bytes. Only a successful final receipt authorizes use. *)
+PROCEDURE Preview*(VAR d: Driver; VAR c: A.Context; h: Job; offset: INTEGER; VAR dst: ARRAY OF BYTE): INTEGER;
+VAR jobs: Supervisor; x: Link; rc: INTEGER;
+BEGIN
+  rc := C.Owner(d.core,c);
+  IF rc = Ok THEN
+    x := Worker(d,h);
+    IF x # NIL THEN jobs := x.jobs(Supervisor); END;
+    IF x = NIL THEN rc := Stale
+    ELSIF offset < 0 THEN rc := Invalid
+    ELSIF W.Preview(jobs.pool,jobs.worker,offset,dst) # W.Ok THEN rc := Pending END
+  END
+RETURN rc END Preview;
+
+(** Authorize a reserved dialogue suffix only while its producer is live. *)
+PROCEDURE Resume*(VAR d: Driver; VAR c: A.Context; h: Job; now: INTEGER): INTEGER;
+VAR jobs: Supervisor; x: Link; rc: INTEGER;
+BEGIN
+  rc := C.Owner(d.core,c);
+  IF rc = Ok THEN
+    x := Worker(d,h);
+    IF x # NIL THEN jobs := x.jobs(Supervisor); END;
+    IF x = NIL THEN rc := Stale
+    ELSE
+      rc := A.Check(c,jobs.producer,now);
+      IF rc = Ok THEN
+        IF W.Resume(jobs.pool,jobs.worker) # W.Ok THEN rc := Busy ELSE Refresh(d.core,x,now) END
+      END
+    END
+  END
+RETURN rc END Resume;
+
+(** Request cancellation. The process stays owned through reap. *)
+PROCEDURE CancelJob*(VAR d: Driver; VAR c: A.Context; h: Job): INTEGER;
+VAR x: Link; rc: INTEGER;
+BEGIN
+  rc := C.Owner(d.core,c);
+  IF rc = Ok THEN
+    x := Worker(d,h);
+    IF x = NIL THEN rc := Stale ELSE rc := A.RequestStop(c,x.jobs(Supervisor).producer) END
+  END
+RETURN rc END CancelJob;
+
+(** Consume only a settled, unclaimed result. A short destination can retry. *)
+PROCEDURE TakeJob*(VAR d: Driver; VAR c: A.Context; h: Job; VAR dst: ARRAY OF BYTE;
+                   start,count: INTEGER; VAR report: W.Receipt): INTEGER;
+VAR jobs: Supervisor; x: Link; rc: INTEGER; progress: W.Progress;
+BEGIN
+  rc := C.Owner(d.core,c);
+  IF rc = Ok THEN
+    x := Worker(d,h);
+    IF x # NIL THEN jobs := x.jobs(Supervisor); END;
+    IF x = NIL THEN rc := Stale
+    ELSIF (start < 0) OR (start > LEN(dst)) OR (count < 0) OR (count > LEN(dst)-start) THEN rc := Invalid
+    ELSIF ~jobs.settled THEN rc := Pending
+    ELSE
+      ASSERT(W.Status(jobs.pool,jobs.worker,progress) = W.Ok);
+      IF (progress.outcome = W.Ok) & (progress.received > count) THEN rc := NoSpace
+      ELSE
+        rc := A.Retire(c,jobs.producer);
+        IF rc = Ok THEN
+          ASSERT(W.Take(jobs.pool,jobs.worker,dst,start,count,report) = W.Ok); x.jobs.jobId := 0; Refresh(d.core,x,d.core.now)
+        END
+      END
+    END
+  END
+RETURN rc END TakeJob;
+
+
+(** Claim a context and create its only wait set. *)
+PROCEDURE Open*(VAR d: Driver; VAR c: A.Context; config: Config): INTEGER;
+RETURN C.Open(d.core,c,config) END Open;
+
+(** Run the same scheduler without OS endpoints or a blocking wait. *)
+PROCEDURE OpenSimulated*(VAR d: Driver; VAR c: A.Context; config: Config): INTEGER;
+RETURN C.OpenSimulated(d.core,c,config) END OpenSimulated;
+
+(** One coalescing work slot, one socket and optionally one independent worker. *)
+PROCEDURE Register*(VAR d: Driver; VAR c: A.Context; label: INTEGER; cfg: W.Config;
+                    VAR source: Source): INTEGER;
+VAR options: Options;
+BEGIN
+  options.parallelism := cfg.parallelism; options.config := cfg
+RETURN C.Register(d.core,c,label,options,Create,source) END Register;
+
+(** Permanent label convenience. Use Register for dynamic ownership. *)
+PROCEDURE Add*(VAR d: Driver; VAR c: A.Context; label: INTEGER; cfg: W.Config): INTEGER;
+VAR source: Source;
+RETURN Register(d,c,label,cfg,source) END Add;
+
+(** Delay-safe post. A recycled label cannot receive its predecessor's work. *)
+PROCEDURE PostSource*(VAR d: Driver; VAR c: A.Context; source: Source): INTEGER;
+RETURN C.PostSource(d.core,c,source) END PostSource;
+
+(** Withdraw pending local work. Live and uncollected operations pin the source. *)
+PROCEDURE Retire*(VAR d: Driver; VAR c: A.Context; source: Source): INTEGER;
+RETURN C.Retire(d.core,c,source,Dispose) END Retire;
+
+(** Make one local continuation eligible. Repeated posts coalesce. *)
+PROCEDURE Post*(VAR d: Driver; VAR c: A.Context; label: INTEGER): INTEGER;
+RETURN C.Post(d.core,c,label) END Post;
+
+(** Borrow until DetachSocket. No async credit or scope is held while idle. *)
+PROCEDURE AttachSocket*(VAR d: Driver; VAR c: A.Context; source: Source;
+                        VAR socket: N.Handle; interest: INTEGER; VAR h: Connection): INTEGER;
+RETURN C.AttachSocket(d.core,c,source,socket,interest,h) END AttachSocket;
+
+(** AttachSocket for a connected or pending Net.TCP stream. *)
+PROCEDURE AttachStream*(VAR d: Driver; VAR c: A.Context; source: Source;
+                        VAR stream: TCP.Stream; interest: INTEGER; VAR h: Connection): INTEGER;
+RETURN C.AttachStream(d.core,c,source,stream,interest,h) END AttachStream;
+
+(** AttachSocket for a Net.TCP listener, whose only interest is Read. *)
+PROCEDURE AttachListener*(VAR d: Driver; VAR c: A.Context; source: Source;
+                          VAR listener: TCP.Listener; VAR h: Connection): INTEGER;
+RETURN C.AttachListener(d.core,c,source,listener,h) END AttachListener;
+
+(** Keep the borrow intact on failed removal. The caller closes the socket. *)
+PROCEDURE DetachSocket*(VAR d: Driver; VAR c: A.Context; h: Connection): INTEGER;
+RETURN C.DetachSocket(d.core,c,h) END DetachSocket;
+
+(** Admit a fresh operation. Reuse an unchanged membership without a host call. *)
+PROCEDURE WatchOn*(VAR d: Driver; VAR c: A.Context; connection: Connection; scope: A.Scope;
+                   interest,deadline: INTEGER; VAR h: Watch; VAR event: A.Event): INTEGER;
+RETURN C.WatchOn(d.core,c,connection,scope,interest,deadline,h,event) END WatchOn;
+
+(** Register a borrowed socket. The generated cookie changes with every interest. *)
+PROCEDURE StartWatch*(VAR d: Driver; VAR c: A.Context; label: INTEGER; scope: A.Scope;
+                      VAR socket: N.Handle; interest,deadline: INTEGER;
+                      VAR h: Watch; VAR event: A.Event): INTEGER;
+RETURN C.StartWatch(d.core,c,label,scope,socket,interest,deadline,h,event) END StartWatch;
+
+(** Validate the current notification before an effect. *)
+PROCEDURE CheckWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; cookie,now: INTEGER): INTEGER;
+RETURN C.CheckWatch(d.core,c,h,cookie,now) END CheckWatch;
+
+(** CheckWatch and one read of the watched socket in a single step. On Ok status
+    holds the IO outcome. n is committed even if the watch is then cancelled. *)
+PROCEDURE ReadSome*(VAR d: Driver; VAR c: A.Context; h: Watch; cookie,now: INTEGER;
+                    VAR dst: ARRAY OF BYTE; VAR n,status: INTEGER): INTEGER;
+RETURN C.ReadSome(d.core,c,h,cookie,now,dst,n,status) END ReadSome;
+
+(** CheckWatch and one write to the watched socket in a single step. After a
+    short transfer send only what follows the first n bytes. *)
+PROCEDURE WriteSome*(VAR d: Driver; VAR c: A.Context; h: Watch; cookie,now: INTEGER;
+                     src: ARRAY OF BYTE; VAR n,status: INTEGER): INTEGER;
+RETURN C.WriteSome(d.core,c,h,cookie,now,src,n,status) END WriteSome;
+
+(** Move or disarm a watch timer. The registration and cookie stay unchanged. *)
+PROCEDURE RescheduleWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; deadline,now: INTEGER): INTEGER;
+RETURN C.RescheduleWatch(d.core,c,h,deadline,now) END RescheduleWatch;
+
+(** Invalidate queued readiness only after successful modification. *)
+PROCEDURE ChangeWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; interest,now: INTEGER): INTEGER;
+RETURN C.ChangeWatch(d.core,c,h,interest,now) END ChangeWatch;
+
+(** On Pending the driver owns detach retries. *)
+PROCEDURE FinishWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; now,outcome,reason: INTEGER): INTEGER;
+RETURN C.FinishWatch(d.core,c,h,now,outcome,reason) END FinishWatch;
+
+(** Return a detached watch's receipt once. *)
+PROCEDURE TakeWatch*(VAR d: Driver; VAR c: A.Context; h: Watch; VAR report: T.Report): INTEGER;
+RETURN C.TakeWatch(d.core,c,h,report) END TakeWatch;
+
+(** Non-consuming scheduler and provider ledger. *)
+PROCEDURE Inspect*(VAR d: Driver; VAR c: A.Context; now: INTEGER; VAR s: State): INTEGER;
+RETURN C.Inspect(d.core,c,now,s) END Inspect;
+
+(** Perform at most one wait and dispatch at most one source or one task. *)
+PROCEDURE Turn*(VAR d: Driver; VAR c: A.Context; clock: Time.Clock; capNs: INTEGER;
+                VAR step: A.Step; VAR state: State): INTEGER;
+RETURN C.Turn(d.core,c,clock,capNs,step,state,Service) END Turn;
+
+(** Stop admission and start coordinated cancellation. Keep turning until Drained. *)
+PROCEDURE Shutdown*(VAR d: Driver; VAR c: A.Context; now: INTEGER): INTEGER;
+RETURN C.Shutdown(d.core,c,now) END Shutdown;
+
+(** Release only after task, source, child and result obligations have drained. *)
+PROCEDURE Close*(VAR d: Driver; VAR c: A.Context; now: INTEGER): INTEGER;
+RETURN C.Close(d.core,c,now,Dispose) END Close;
+END AsyncIO.Driver.
