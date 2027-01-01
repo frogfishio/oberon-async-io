@@ -7,5 +7,5 @@ files = ["src/**"]
 
 [dependencies]
 "@oberon/async" = "^1.0.0"
-"@oberon/async-io" = "^1.0.0"
+"@oberon/async-io" = "^1.1.0"
 "@oberon/stdlib" = "^1.0.0"

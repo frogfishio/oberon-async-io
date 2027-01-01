@@ -1,0 +1,57 @@
+(* Tests of AsyncIO.Files. Without an argument, the program runs all that it can alone. tests/files/run.capt runs this too, with a limit of time, and what
+   needs help from outside: files without permissions, a pipe with a name, a look at the processes. *)
+MODULE Main;
+IMPORT Files := AsyncIO.Files, Helper := AsyncIO.Files.Helper, Bad, Children := Process.Children, Kit, Plain, Process, Relay, Trouble;
+
+PROCEDURE Suite(name, other: STRING);
+BEGIN
+  Kit.Enter;
+  IF name = "plain" THEN Plain.All
+  ELSIF name = "trouble" THEN Trouble.All
+  ELSIF name = "bad" THEN Bad.All
+  ELSIF name = "deadlines" THEN Trouble.Deadlines
+  ELSIF name = "dead" THEN Trouble.Dead
+  ELSIF name = "slow" THEN Bad.Slow(FALSE)
+  ELSIF name = "slow-later" THEN Bad.Slow(TRUE)
+  ELSIF name = "rights" THEN Plain.Rights
+  ELSE Plain.Absolute(other)
+  END;
+  Kit.Leave
+END Suite;
+
+(* Start this program once more, wait until it has left this file, and end before it does. *)
+PROCEDURE Leave(what, sign: STRING);
+VAR child: Children.Child; args, env: ARRAY 1 OF STRING; setup: Children.Setup;
+BEGIN
+  Kit.Enter; args[0] := what; setup.input := Children.Discard; setup.output := Children.Discard; setup.error := Children.Discard;
+  ASSERT(Children.StartWith(child, Kit.Program(), args, 1, env, 0, setup) = Children.Ok); Kit.Until(sign, 1)
+END Leave;
+
+PROCEDURE main(): INTEGER;
+VAR what, other: STRING; code: INTEGER;
+BEGIN
+  IF Process.Argument(0, what) # Process.Ok THEN what := "" END;
+  IF what = "forgetful" THEN Plain.Forgetful
+  ELSIF Relay.Asked() THEN Relay.Run
+  ELSIF Bad.Asked() THEN code := Bad.Behave()
+  ELSIF ~Files.Serve() THEN
+    IF what = "" THEN Suite("plain", ""); Suite("trouble", ""); Suite("deadlines", ""); Suite("dead", ""); Suite("bad", ""); Suite("slow", ""); Suite("slow-later", "")
+    ELSIF (what = "plain") OR (what = "trouble") OR (what = "deadlines") OR (what = "dead") OR (what = "bad") OR (what = "slow") OR (what = "slow-later")
+      OR (what = "rights") THEN Suite(what, "")
+    ELSIF (what = "absolute") & (Process.Argument(1, other) = Process.Ok) THEN Suite(what, other)
+    ELSIF ((what = "with") OR (what = "without")) & (Process.Argument(1, other) = Process.Ok) THEN Kit.Enter; Plain.With(other, what = "with"); Kit.Leave
+    ELSIF what = Helper.Marker THEN Plain.Marked; code := 9
+    ELSIF what = "swap" THEN Leave("swapped", "ready")
+    ELSIF what = "swapped" THEN Plain.Swapped
+    ELSIF what = "job" THEN Plain.Job
+    ELSIF what = "mourner" THEN Relay.Mourn
+    ELSIF what = "orphan" THEN Trouble.Orphan
+    ELSIF what = "linger" THEN Leave("lingering", "closed")
+    ELSIF what = "lingering" THEN Trouble.Linger
+    ELSE code := 9
+    END
+  END;
+  Kit.Forget
+RETURN code
+END main;
+END Main.

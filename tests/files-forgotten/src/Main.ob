@@ -1,0 +1,33 @@
+(* A program that forgot Files.Serve and Workers.Serve. Each copy of it that starts would open helpers and workers again. Only tests/files/run.capt starts it: in
+   a folder of its own, where each start leaves a byte in `starts`. As a second guard, it does nothing after 12 starts. *)
+MODULE Main;
+IMPORT Async, AsyncIO, Files := AsyncIO.Files, Helper := AsyncIO.Files.Helper, IO, F := IO.Files, D := IO.Directories, E := Host.Events, Workers, Text;
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; files: Files.Helpers; pool: Workers.Pool;
+
+PROCEDURE Mark(name: STRING);
+VAR f: F.File; n: INTEGER;
+BEGIN ASSERT(F.OpenAppend(f, name) = IO.Ok); ASSERT(F.WriteAll(f, "x"::bytes, n) = IO.Ok); ASSERT(F.Close(f) = IO.Ok)
+END Mark;
+
+PROCEDURE Work;
+VAR job, i, status: INTEGER; got: Workers.Result; set: E.Handle; key, flags: INTEGER;
+BEGIN
+  ASSERT(Async.Open(tasks, 9) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  IF Files.Open(files, poller, tasks, 2) = Files.NotServed THEN Mark("refused") ELSE Mark("opened") END;
+  IF Workers.Open(pool, 2) = Workers.Ok THEN
+    FOR i := 1 TO 2 DO status := Workers.Submit(pool, Text.Encode("x"), job) END;
+    status := Workers.Take(pool, 0, 1000, got)
+  END;
+  (* It stays a while, as a server does. *)
+  ASSERT(E.Create(set) = 0); status := E.Wait(set, 2000, key, flags); ASSERT(E.Close(set) = 0)
+END Work;
+
+PROCEDURE main(): INTEGER;
+VAR info: D.Info; why: INTEGER;
+BEGIN
+  Mark("starts"); IF Helper.IsHelper() THEN Mark("helpers") END;
+  ASSERT(D.Inspect("starts", info, why) = IO.Ok); IF info.size <= 12 THEN Work ELSE Mark("many") END
+RETURN 0
+END main;
+END Main.

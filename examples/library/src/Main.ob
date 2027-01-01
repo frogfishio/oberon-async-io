@@ -1,0 +1,41 @@
+(* For authors of libraries: how to use Reserve, NextReserved and Release. The library is Lines. This program has one task, which ticks three times, and then
+   ends although the second process still runs. *)
+MODULE Main;
+IMPORT Async, AsyncIO, Lines, Process, Text, Console := IO.Console, C := Host.Console;
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller;
+
+(* The second process is this program again. It says one word, and is silent until its input ends. If something else ends it, its exit status is not 0,
+   and Lines.Close sees that. *)
+PROCEDURE Second(): INTEGER;
+VAR block: ARRAY 10 OF BYTE; n, status: INTEGER;
+BEGIN
+  ASSERT(Console.PrintLine("hello") = 0); REPEAT status := C.ReadSome(block, 0, LEN(block), n) UNTIL status # 0;
+  IF status = 1 THEN status := 0 END   (* 1: the input has ended *)
+RETURN status
+END Second;
+
+(* Tick, and sleep until the next tick. *)
+PROCEDURE Do(step: Async.Step);
+BEGIN
+  ASSERT(Console.PrintLine("tick " + Text.FromInt(step.context)) = 0);
+  IF step.context = 3 THEN ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+  ELSE ASSERT(AsyncIO.Sleep(poller, tasks, step, 300, step.context + 1) = Async.Ok)
+  END
+END Do;
+
+PROCEDURE main(): INTEGER;
+VAR step: Async.Step; task, status, result: INTEGER; name: STRING;
+BEGIN
+  IF Process.ArgumentCount() = 1 THEN result := Second()
+  ELSE
+    ASSERT(Process.ProgramName(name) = Process.Ok); ASSERT(Async.Open(tasks, 4) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+    Lines.Open(poller, tasks, name, "second"); ASSERT(Async.Spawn(tasks, 1, task) = Async.Ok);
+    REPEAT status := Lines.Next(poller, tasks, step); IF status = Async.Ok THEN Do(step) END UNTIL status # Async.Ok;
+    ASSERT(status = Async.Empty); ASSERT(Async.Status(tasks, task) = Async.Succeeded);   (* Nobody waits any more, and the task has done its work. *)
+    ASSERT(Console.PrintLine("the other process said " + Text.FromInt(Lines.received) + " bytes, and nobody waits for more") = 0);
+    Lines.Close(poller, tasks); ASSERT(AsyncIO.Close(poller, tasks) = Async.Ok)
+  END
+RETURN result
+END main;
+END Main.

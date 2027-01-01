@@ -1,0 +1,12 @@
+(* What AsyncIO.Files uses of Host.Children, over FakeWorkers: to wait for one helper without a set. *)
+MODULE FakeChildren;
+IMPORT Fake, FakeWorkers;
+VAR waits*: INTEGER;
+
+PROCEDURE Wait*(VAR child: Fake.Handle; milliseconds: INTEGER; VAR kind, code: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  INC(waits); Fake.Later(milliseconds); status := FakeWorkers.Reap(child, code); kind := 1; IF status = 3 THEN status := 2 END
+RETURN status
+END Wait;
+END FakeChildren.

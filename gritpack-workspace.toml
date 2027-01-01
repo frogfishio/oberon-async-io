@@ -52,3 +52,53 @@ role = "tooling"
 path = "examples/client"
 adapter = "native"
 role = "tooling"
+
+[[members]]
+path = "tests/handles"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/pipes"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/files"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/files-workers"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/files-forgotten"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/files"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/model"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/ask"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/library"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/child"
+adapter = "native"
+role = "tooling"

@@ -1,0 +1,125 @@
+;; Runs src with a private copy of the library in which Host.Events, the sockets and the clock are those of src/Fake.ob. Nothing is changed in the
+;; repository, no socket is opened, and the library itself holds nothing that is there only for this test.
+;;
+;;   1. The same random programs, with calls of 1.0.0 only, run with version 1.0.0 and with this one. Every status, step, outcome, value and time
+;;      must be the same, in the same order. Version 1.0.0 comes from git. The system refuses new waits here, but no change of a wait: 1.0.0 did not
+;;      repair what that breaks. ../retirement has the cases.
+;;   2. Random programs and single cases with AwaitAgain and the other calls of 1.1.0. src says what must hold.
+;;
+;;   captain build tests/simulation/check.capt -o check.capb
+;;   captain run check.capb simulation repository="$PWD" packages="$PWD/.." oberon="$(command -v oberon)" scratch=/tmp options= --allow-exec --allow-write /tmp
+;;
+;; `packages`: the folder with oberon-stdlib, oberon-async and oberon-reactor. `options`: what the compiler gets, such as --release, or nothing.
+;; It fails with an exit status other than 0, and says why before.
+module Oberon::AsyncIOSimulation.
+
+struct Edit { from: Text, to: Text }.
+
+place at: Text -> Path [ (Path parse: at) ifOk: [ :p | ret p ] ifFail: [ :e | ]. ret "/not-a-path"#path. ].
+read path: Text -> Text [ ret ((readFileText path: (place at: path) maxBytes: 16MiB) content). ].
+write path: Text content: Text -> Text [ x := createFileText path: (place at: path) content: content. ret "". ].
+
+;; Run a program. "" if it ended with 0, else what it said.
+step program: Text args: List[Text] -> Text [
+  o := exec program: (place at: program) args: args timeout: 9min stdoutLimit: 16MiB stderrLimit: 16MiB checkExit: false.
+  (o success) ifTrue: [ ret "" ].
+  ret (((program append: " ended with ") append: (Text from: (o exitCode))) append: ": ") append: (((o stdout) append: (o stderr)) trimmed).
+].
+
+;; `text` with the edits, or a text that starts with "!" if there is nothing to edit.
+edited text: Text edits: List[Edit] -> Text [
+  edits forEach: [ :e |
+    (text contains: (e from)) ifFalse: [ ret ("!not in the library: " append: (e from)) ].
+    text := text replace: (e from) with: (e to). ].
+  ret text.
+].
+
+both of: Text -> List[Edit] [
+  ret #(
+    Edit { from: "IMPORT Async, IO, Host,", to: "IMPORT Async, IO," },
+    Edit { from: "E := Host.Events", to: "E := Fake" },
+    Edit { from: "TCP := Net.TCP", to: "TCP := FakeTCP" },
+    Edit { from: "Host.Monotonic()", to: "E.Monotonic()" },
+    ;; So a poller can be full. The largest programs in src have as many tasks.
+    Edit { from: "MaxWaits = Async.MaxCapacity;", to: "MaxWaits = 200;" }
+  ).
+].
+
+added of: Text -> List[Edit] [
+  ret #( Edit { from: "MaxNotes = Async.MaxCapacity;", to: "MaxNotes = 200;" }, Edit { from: "UDP := Net.UDP", to: "UDP := FakeUDP" }, Edit { from: "W := Host.Workers", to: "W := FakeWorkers" },
+    Edit { from: "N := Host.Net", to: "N := FakeNet" }, Edit { from: "U := Host.UDP", to: "U := FakeNet" } ).
+].
+
+;; Build src with this library, already edited, in the folder `at`. "" or what went wrong.
+assemble at: Text library: Text tests: Text packages: Text oberon: Text options: List[Text] old: bool -> Text [
+  (library startsWith: "!") ifTrue: [ ret library ].
+  bad := step program: "mkdir" args: #( "-p", (at append: "/src/library") ).
+  (bad = "") ifFalse: [ ret bad ].
+  #( "stdlib", "async", "reactor" ) forEach: [ :name |
+    bad := step program: "cp" args: #( "-R", (((packages append: "/oberon-") append: name) append: "/src"), ((at append: "/src/") append: name) ).
+    (bad = "") ifFalse: [ ret bad ]. ].
+  bad := step program: "cp" args: #( "-R", (tests append: "/src"), (at append: "/src/main") ).
+  (bad = "") ifFalse: [ ret bad ].
+  write path: (at append: "/src/library/AsyncIO.ob") content: library.
+  write path: (at append: "/gritpack.toml") content: "[package]\nname = \"simulation\"\nversion = \"1.0.0\"\ndialect = \"oberon/07z\"\nencoding = \"source/utf8\"\nfiles = [\"src/**\"]\n".
+  old ifTrue: [
+    ;; Version 1.0.0 does not have these calls.
+    kept := List empty: Text.
+    ((read path: (tests append: "/src/Main.ob")) lines) forEach: [ :l | ((l trimmed) endsWith: "(* 1.1 *)") ifFalse: [ kept := kept push: l ]. ].
+    step program: "rm" args: #( (at append: "/src/main/Main.ob"), (at append: "/src/main/Cases.ob") ).
+    write path: (at append: "/src/main/Main.ob") content: ((kept join: "\n") append: "\n"). ].
+  args := #( "build", at, "--root-file", "src/main/Main.ob", "-q", "-o", (at append: "/test") ).
+  options forEach: [ :o | args := args push: o ].
+  ret step program: oberon args: args.
+].
+
+;; What the programs say, or a text that starts with "!".
+output at: Text mode: Text count: Text -> Text [
+  o := exec program: (place at: (at append: "/test")) args: #( mode, "0", count ) timeout: 9min stdoutLimit: 16MiB stderrLimit: 16MiB checkExit: false.
+  (o success) ifTrue: [ ret (o stdout) ].
+  ret ("!" append: (o stdout)) append: (o stderr).
+].
+
+inside at: Text released: Text repository: Text packages: Text oberon: Text options: List[Text] -> Text [
+  tests := repository append: "/tests/simulation".
+  before := at append: "/before". now := at append: "/now".
+  bad := assemble at: before library: (edited text: released edits: (both of: "")) tests: tests packages: packages oberon: oberon options: options old: true.
+  (bad = "") ifFalse: [ ret bad ].
+  library := edited text: (read path: (repository append: "/src/AsyncIO.ob")) edits: (both of: "").
+  library := edited text: library edits: (added of: "").
+  bad := assemble at: now library: library tests: tests packages: packages oberon: oberon options: options old: false.
+  (bad = "") ifFalse: [ ret bad ].
+  a := output at: before mode: "old" count: "160". b := output at: now mode: "old" count: "160".
+  ((a startsWith: "!") | (b startsWith: "!")) ifTrue: [ ret ((a append: "\n") append: b) ].
+  (a = b) ifFalse: [
+    old := (a lines). i := 0.
+    (b lines) forEach: [ :l | (l = (old at: i)) ifFalse: [ ret ("another order or answer than in 1.0.0: " append: l) ]. i := i + 1. ].
+    ret "fewer programs than with 1.0.0". ].
+  c := output at: now mode: "again" count: "160".
+  (c startsWith: "!") ifTrue: [ ret c ].
+  ret "".
+].
+
+judge released: Text repository: Text packages: Text oberon: Text scratch: Text options: Text -> Result[Text] [
+  words := List empty: Text.
+  (options splitOn: " ") forEach: [ :o | (o = "") ifFalse: [ words := words push: o ]. ].
+  made := exec program: "mktemp"#path args: #( "-d", (scratch append: "/simulation.XXXXXX") ) checkExit: true.
+  at := ((made stdout) trimmed).
+  bad := inside at: at released: released repository: repository packages: packages oberon: oberon options: words.
+  step program: "rm" args: #( "-r", at ).
+  (bad = "") ifTrue: [ ret Ok { v: "passed" } ].
+  ;; A returned Fail would end with 0 here, and a script would take it for a success.
+  exec program: "sh"#path args: #( "-c", "echo \"$1\" >&2; exit 1", "sh", bad ) checkExit: true.
+  ret Fail { err: Err { kind: #CheckFailed, message: bad } }.
+].
+
+;; `released` is the src/AsyncIO.ob of version 1.0.0.
+export compare released: Text repository: Text packages: Text oberon: Text scratch: Text options: Text -> Result[Text] [
+  ret judge released: (read path: released) repository: repository packages: packages oberon: oberon scratch: scratch options: options.
+].
+
+export simulation repository: Text packages: Text oberon: Text scratch: Text options: Text -> Result[Text] [
+  ;; If version 1.0.0 is not in this clone, git says so, and this ends here.
+  released := exec program: "git"#path args: #( "-C", repository, "show", "734f79e:src/AsyncIO.ob" ) stdoutLimit: 16MiB checkExit: true.
+  ret judge released: (released stdout) repository: repository packages: packages oberon: oberon scratch: scratch options: options.
+].

@@ -1,0 +1,51 @@
+(* Files beside a socket that the system refuses to take out. The helper in FakeWorkers gets ready, takes each job, and never answers. *)
+MODULE Jobs;
+IMPORT Async, P := AsyncIO, Files := AsyncIO.Files, Cases, Fake, Workers := FakeWorkers;
+VAR files: Files.Helpers; job: Async.Step;
+
+(* A task has given a job that has to end after 50 milliseconds. *)
+PROCEDURE Hand(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR task: INTEGER;
+BEGIN
+  ASSERT(~Files.Serve()); Workers.Role(Workers.Mute); ASSERT(Files.OpenWith(files, p, t, 1, Workers.Program) = Async.Ok); ASSERT(Async.Spawn(t, 9, task) = Async.Ok);
+  Fake.Rest; ASSERT(Files.Next(files, p, t, 0, job) = Async.Ok); ASSERT(job.id = task);
+  ASSERT(Files.Read(files, t, job, "file", 0, 10, P.Later(50), 9) = Async.Ok); Fake.Rest
+END Hand;
+
+PROCEDURE Over(VAR p: P.Poller; VAR t: Async.Runtime; step: Async.Step);
+VAR result: Async.Result;
+BEGIN
+  ASSERT(step.id = job.id); ASSERT((step.outcome = Async.Failed) & (step.value = P.TimedOut)); ASSERT(Async.Complete(t, step, Async.Succeeded, 0) = Async.Ok);
+  ASSERT(Async.Take(t, job.id, result) = Async.Ok); Cases.Obey; ASSERT(Files.Close(files, p, t, 0) = Async.Ok)
+END Over;
+
+(* The job ends at its deadline, not later. *)
+PROCEDURE Punctual(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR step: Async.Step; before: INTEGER;
+BEGIN
+  before := P.Now(); Hand(p, t); ASSERT(Files.Next(files, p, t, P.Forever, step) = Async.Ok);
+  ASSERT(P.Now() - before = 50 * Fake.Millisecond); ASSERT(Fake.waits < 200); Over(p, t, step)
+END Punctual;
+
+(* So it does if Next cannot even wait, and says Broken. *)
+PROCEDURE Helpless(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR step: Async.Step; status, calls: INTEGER;
+BEGIN
+  Hand(p, t);
+  REPEAT INC(calls); ASSERT(calls < 20); Fake.Rest; status := Files.Next(files, p, t, P.Forever, step); Fake.Pass(10) UNTIL status # P.Broken;
+  ASSERT(status = Async.Ok); ASSERT(calls > 1); Over(p, t, step)
+END Helpless;
+
+PROCEDURE Run*(name: STRING): BOOLEAN;
+VAR known: BOOLEAN;
+BEGIN
+  known := TRUE;
+  IF name = "job beside a refusal" THEN
+    Cases.Left(1000000, Fake.Keep); Fake.Mark(0, 0, TRUE); Cases.Sleeps(0); Cases.Do(Punctual); Cases.Finish
+  ELSIF name = "job, and nothing to wait for the time with" THEN
+    Cases.Nowhere; Fake.Only(0); Cases.Sleeps(0); Cases.Do(Helpless); Cases.Finish
+  ELSE known := FALSE
+  END
+RETURN known
+END Run;
+END Jobs.

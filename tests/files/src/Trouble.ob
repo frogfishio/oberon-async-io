@@ -1,0 +1,328 @@
+(* Slow disks, limits of time, cancelled tasks, helpers that die, and the end of the program. Relay makes the disk hang and the helper die. *)
+MODULE Trouble;
+IMPORT Async, AsyncIO, Files := AsyncIO.Files, F := IO.Files, Kit, Text, Children := Process.Children;
+
+CONST Many = 60;
+
+VAR t, u, v: Async.Step; r: Files.Result; ended: Async.Result;
+
+PROCEDURE Append(VAR step: Async.Step; path: STRING; data: BYTES; deadline, context: INTEGER);
+BEGIN ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, step, Kit.At(path), data, Files.Quick, deadline, context) = Async.Ok)
+END Append;
+
+PROCEDURE Read(VAR step: Async.Step; path: STRING; deadline, context: INTEGER);
+BEGIN ASSERT(Files.ReadAll(Kit.it.files, Kit.it.tasks, step, Kit.At(path), 1000000, deadline, context) = Async.Ok)
+END Read;
+
+(* All other tasks go on while every helper hangs, also one that is always ready. *)
+PROCEDURE Meanwhile;
+VAR step: Async.Step; sleeper, busy, slept, turns: INTEGER;
+BEGIN
+  Kit.Open(1); Kit.Start(t); Append(t, "log", BYTES("a"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Stop;
+  Append(t, "log", BYTES("b"::bytes), Kit.Later(), 2);
+  ASSERT(Async.Spawn(Kit.it.tasks, 3, sleeper) = Async.Ok); ASSERT(Async.Spawn(Kit.it.tasks, 4, busy) = Async.Ok);
+  WHILE slept < 20 DO
+    ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, AsyncIO.Forever, step) = Async.Ok);
+    IF step.id = sleeper THEN INC(slept); ASSERT(AsyncIO.Sleep(Kit.it.poller, Kit.it.tasks, step, 1, 3) = Async.Ok)
+    ELSE ASSERT(step.id = busy); INC(turns); ASSERT(Async.Yield(Kit.it.tasks, step, 4) = Async.Ok)   (* t waits *)
+    END
+  END;
+  ASSERT(turns > 20); Kit.Go;   (* and the answer comes through, although one task is always ready *)
+  WHILE turns >= 0 DO
+    ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, AsyncIO.Forever, step) = Async.Ok);
+    IF step.id = t.id THEN turns := -1; ASSERT((step.outcome = Async.Succeeded) & (step.context = 2)); Kit.End(step)
+    ELSIF step.id = sleeper THEN ASSERT(AsyncIO.Sleep(Kit.it.poller, Kit.it.tasks, step, 1, 3) = Async.Ok)
+    ELSE ASSERT(Async.Yield(Kit.it.tasks, step, 4) = Async.Ok)
+    END
+  END;
+  ASSERT(Kit.Holds("log", BYTES("ab"::bytes)));
+  ASSERT(Async.Cancel(Kit.it.tasks, sleeper) = Async.Ok); ASSERT(Async.Cancel(Kit.it.tasks, busy) = Async.Ok);
+  ASSERT(Async.Take(Kit.it.tasks, sleeper, ended) = Async.Ok); ASSERT(Async.Take(Kit.it.tasks, busy, ended) = Async.Ok); Kit.Close
+END Meanwhile;
+
+(* Many tasks write to one file, and each line comes in the order in which it was asked for, although there are more helpers. *)
+PROCEDURE Order;
+VAR steps: ARRAY Many OF Async.Step; step: Async.Step; i, left, seen: INTEGER; all: STRING;
+BEGIN
+  Kit.Open(4);
+  FOR i := 0 TO Many - 1 DO Kit.Start(steps[i]); ASSERT(Async.Suspend(Kit.it.tasks, steps[i], 0) = Async.Ok) END;
+  FOR i := 0 TO Many - 1 DO ASSERT(Async.Resume(Kit.it.tasks, steps[i].id, Async.Succeeded, i) = Async.Ok) END;
+  left := 2 * Many;
+  WHILE left > 0 DO
+    ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, Kit.Patience, step) = Async.Ok);
+    IF step.context = 0 THEN
+      (* Every third reads what was written before it. *)
+      IF step.value MOD 3 = 2 THEN Read(step, "order", Kit.Later(), 1000 + step.value)
+      ELSE Append(step, "order", Text.Encode(Text.FromInt(step.value) + "\n"), Kit.Later(), 1)
+      END
+    ELSE
+      ASSERT(step.outcome = Async.Succeeded);
+      IF step.context >= 1000 THEN
+        seen := step.context - 1000; all := ""; FOR i := 0 TO seen DO IF i MOD 3 # 2 THEN all := all + (Text.FromInt(i) + "\n") END END;
+        ASSERT(Files.Take(Kit.it.files, step, r) = Async.Ok); ASSERT(r.data = Text.Encode(all))   (* neither less nor more than before it *)
+      END;
+      Kit.End(step)
+    END;
+    DEC(left)
+  END;
+  all := ""; FOR i := 0 TO Many - 1 DO IF i MOD 3 # 2 THEN all := all + (Text.FromInt(i) + "\n") END END;
+  ASSERT(Kit.Holds("order", Text.Encode(all))); Kit.Close
+END Order;
+
+(* Another file does not wait for a file that hangs, if there is a helper for it. The one that hangs is stopped alone. *)
+PROCEDURE Apart;
+BEGIN
+  Kit.Open(1); Kit.Start(t); Append(t, "one", BYTES("1"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Stop;
+  Append(t, "one", BYTES("2"::bytes), Kit.Later(), 1); Kit.Start(u); Append(u, "two", BYTES("3"::bytes), AsyncIO.Later(100), 2);
+  Kit.Expect(u, 2, Async.Failed, AsyncIO.TimedOut); ASSERT(~Kit.Exists("two"));   (* it waited, so nothing was written *)
+  ASSERT(Files.Take(Kit.it.files, u, r) = Async.Empty); Kit.End(u);
+  Kit.Go; Kit.Expect(t, 1, Async.Succeeded, 1); Kit.End(t); ASSERT(~Kit.Exists("two")); ASSERT(Kit.Holds("one", BYTES("12"::bytes)));
+  Kit.Close
+END Apart;
+
+(* The time is over after the job was handed over. A write is uncertain, is still done, and only once. What is asked for after it comes after it. *)
+PROCEDURE TooLate;
+BEGIN
+  Kit.Open(1); Kit.Start(t); Append(t, "late", BYTES("1"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Stop;
+  Append(t, "late", BYTES("2"::bytes), AsyncIO.Later(100), 2); Kit.Expect(t, 2, Async.Failed, Files.Uncertain);   (* a write *)
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Empty); ASSERT(Kit.Holds("late", BYTES("1"::bytes)));
+  Read(t, "late", Kit.Later(), 3); Kit.Quiet(50); Kit.Go; Kit.Expect(t, 3, Async.Succeeded, 2);
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.data = BYTES("12"::bytes));   (* once *)
+  Kit.Stop; Read(t, "late", AsyncIO.Later(100), 4); Kit.Expect(t, 4, Async.Failed, AsyncIO.TimedOut);   (* a read *)
+  Kit.Go; Read(t, "late", Kit.Later(), 5); Kit.Expect(t, 5, Async.Succeeded, 2);
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.data = BYTES("12"::bytes));   (* not the answer of the one before *)
+  (* A time that is over already: nothing is even begun. *)
+  Append(t, "late", BYTES("3"::bytes), AsyncIO.Now() - 1, 6); Kit.Expect(t, 6, Async.Failed, AsyncIO.TimedOut);
+  ASSERT(AsyncIO.Sleep(Kit.it.poller, Kit.it.tasks, t, 50, 6) = Async.Ok); Kit.Expect(t, 6, 0, 0);
+  ASSERT(Kit.Holds("late", BYTES("12"::bytes)));
+  (* The program was busy for longer than the limit. The answer is there, so it counts. *)
+  Append(t, "late", BYTES("3"::bytes), AsyncIO.Later(300), 7); Kit.Quiet(0); Kit.Pause(1000); Kit.Start(u); Kit.End(u);
+  Kit.Expect(t, 7, Async.Succeeded, 1);   (* there in time *)
+  Kit.End(t); Kit.Close
+END TooLate;
+
+(* The deadline is over, and many other tasks are always ready, so the poller looks seldom. *)
+PROCEDURE Among(many, context, outcome, value: INTEGER);
+VAR step: Async.Step; i, last, limit: INTEGER; busy: ARRAY 1000 OF INTEGER;
+BEGIN
+  FOR i := 0 TO many - 1 DO ASSERT(Async.Spawn(Kit.it.tasks, 9, busy[i]) = Async.Ok) END;
+  last := 0; limit := AsyncIO.Later(15 * Kit.Second);
+  REPEAT
+    ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, AsyncIO.Forever, step) = Async.Ok); ASSERT(AsyncIO.Now() < limit);
+    IF step.id # t.id THEN last := step.id; ASSERT(Async.Yield(Kit.it.tasks, step, 9) = Async.Ok) END
+  UNTIL step.id = t.id;
+  ASSERT(last # 0); ASSERT((step.context = context) & (step.outcome = outcome) & (step.value = value)); t := step;
+  FOR i := 0 TO many - 1 DO ASSERT(Async.Cancel(Kit.it.tasks, busy[i]) = Async.Ok); ASSERT(Async.Take(Kit.it.tasks, busy[i], ended) = Async.Ok) END
+END Among;
+
+(* An answer that is there when the deadline comes counts, however many other tasks want their turn. Without an answer the job ends at its deadline, whether
+   others are busy or not. *)
+PROCEDURE InTime;
+VAR round, many, deadline: INTEGER;
+
+  PROCEDURE Pass;
+  BEGIN WHILE AsyncIO.Now() < deadline DO Kit.Pause(20) END
+  END Pass;
+BEGIN
+  Kit.Open(1); Kit.Start(t); Append(t, "time", BYTES("1"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1);
+  FOR round := 1 TO 4 DO
+    IF round = 1 THEN many := 1 ELSIF round = 2 THEN many := 60 ELSIF round = 3 THEN many := 100 ELSE many := 1000 END;
+    deadline := AsyncIO.Later(2 * Kit.Second); Append(t, "time", BYTES("2"::bytes), deadline, 2); Kit.Quiet(0);
+    Kit.Until("time", round + 1); Pass; Kit.Pause(300); Among(many, 2, Async.Succeeded, 1); ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok);
+    deadline := AsyncIO.Later(1 * Kit.Second); Read(t, "time", deadline, 3); Kit.Quiet(0); Pass; Kit.Pause(300);
+    Among(many, 3, Async.Succeeded, round + 1); ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(LEN(r.data) = round + 1)
+  END;
+  FOR round := 0 TO 1 DO
+    Kit.Stop; Read(t, "time", AsyncIO.Later(200), 4); Kit.Quiet(0); Among(1 + 99 * round, 4, Async.Failed, AsyncIO.TimedOut); Kit.Go;
+    Read(t, "time", Kit.Later(), 5); Kit.Expect(t, 5, Async.Succeeded, 5);
+    Kit.Stop; Append(t, "time", BYTES(""::bytes), AsyncIO.Later(200), 6); Kit.Quiet(0); Among(1 + 99 * round, 6, Async.Failed, Files.Uncertain); Kit.Go;
+    Read(t, "time", Kit.Later(), 5); Kit.Expect(t, 5, Async.Succeeded, 5)
+  END;
+  Kit.Stop; deadline := AsyncIO.Later(200); Read(t, "time", deadline, 4); Kit.Expect(t, 4, Async.Failed, AsyncIO.TimedOut);
+  ASSERT(AsyncIO.Now() < deadline + 15000000000);   (* The deadline wakes Next, although nothing else happens. *)
+  Kit.Go; Kit.End(t); Kit.Close;
+  (* Two helpers hang, and nobody waits in line. The later deadline wakes Next too. *)
+  Kit.Open(2); Kit.Start(t); Kit.Stop; Read(t, "time", AsyncIO.Later(1000), 7); Kit.Start(u); deadline := AsyncIO.Later(2000); Read(u, "time", deadline, 8);
+  Kit.Expect(t, 7, Async.Failed, AsyncIO.TimedOut); Kit.Park(t); Kit.Expect(u, 8, Async.Failed, AsyncIO.TimedOut);
+  ASSERT(AsyncIO.Now() < deadline + 15000000000); Kit.Go; Kit.End(u); Kit.Resume(t); Kit.End(t); Kit.Close
+END InTime;
+
+(* A helper that had nothing to do has died, and nobody has noticed. It gets a job, which goes to another one: in its old place before the jobs that were asked for
+   after it, with its deadline, to an idle helper before a new one starts. That a helper dies after each job is no reason to give up. *)
+PROCEDURE Passed;
+VAR round, hello, dead: INTEGER;
+
+  (* Read once more. The helper that does it dies. *)
+  PROCEDURE Last;
+  BEGIN dead := Kit.Size("ended"); Kit.Mark("after"); Read(t, "passed", Kit.Later(), 2); Kit.Expect(t, 2, Async.Succeeded, 1); Kit.Until("ended", dead + 1)
+  END Last;
+BEGIN
+  Kit.Write("passed", BYTES("1"::bytes)); Kit.Open(1); Kit.Start(t); FOR round := 1 TO 9 DO Read(t, "passed", Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Last END;
+  (* The next job for the same file is there before it is seen that the helper is dead. It stays the next one. *)
+  Kit.Park(t); Kit.Start(u); Kit.Park(u); Kit.Resume(t); Read(t, "passed", Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Last;
+  ASSERT(Async.Resume(Kit.it.tasks, u.id, Async.Succeeded, 0) = Async.Ok);
+  Append(t, "passed", BYTES("2"::bytes), Kit.Later(), 3); Kit.Expect(u, 77, Async.Succeeded, 0); Append(u, "passed", BYTES("3"::bytes), Kit.Later(), 4);
+  Kit.Expect(t, 3, Async.Succeeded, 1); Kit.End(t); Kit.Expect(u, 4, Async.Succeeded, 1); Kit.End(u); ASSERT(Kit.Holds("passed", BYTES("123"::bytes))); Kit.Close;
+  (* An idle one is there. *)
+  Kit.Write("passed", BYTES("1"::bytes)); hello := Kit.Size("hello"); Kit.Open(2); Kit.Start(t); Kit.Until("hello", hello + 2); Kit.Park(t); Kit.Quiet(500); Kit.Resume(t);
+  Last; Read(t, "passed", Kit.Later(), 5); Kit.Expect(t, 5, Async.Succeeded, 1); Kit.Until("ended", dead + 2); ASSERT(Kit.Size("hello") = hello + 2); Kit.End(t); Kit.Close;
+  (* The other one hangs, and none can be started any more. While one is started for the job of t, the deadline of another job comes. *)
+  hello := Kit.Size("hello"); Kit.Open(2); Kit.Start(v); Kit.Park(v); Kit.Start(t); Kit.Until("hello", hello + 2); Kit.Park(t); Kit.Quiet(500); Kit.Resume(t); Last; Kit.Stop; Kit.Park(t);
+  Kit.Start(u); Read(u, "passed", Kit.Later(), 6); Kit.Quiet(200); Kit.Remove("relay"); Kit.Write("role", BYTES("ends-later"::bytes)); Kit.Resume(t);
+  ASSERT(Async.Resume(Kit.it.tasks, v.id, Async.Succeeded, 0) = Async.Ok); dead := AsyncIO.Later(10 * Kit.Second); Read(t, "passed", dead, 7);
+  Kit.Expect(v, 77, Async.Succeeded, 0); Read(v, "passed", AsyncIO.Later(150), 8); Kit.Expect(v, 8, Async.Failed, AsyncIO.TimedOut); Kit.End(v); Kit.Expect(t, 7, Async.Failed, AsyncIO.TimedOut); ASSERT(AsyncIO.Now() < dead + 15000000000);
+  ASSERT(Kit.Size("starts") >= 5); Kit.End(t); dead := Kit.Size("ended"); Kit.Go; Kit.Expect(u, 6, Async.Succeeded, 1); Kit.End(u); Kit.Until("ended", dead + 1); Kit.Remove("role"); Kit.Remove("starts");
+  Kit.Write("relay", BYTES("x"::bytes)); Kit.Close
+END Passed;
+
+(* Results of tasks that are cancelled before they go on take no room. *)
+PROCEDURE Unseen;
+VAR i: INTEGER; long: STRING;
+BEGIN
+  long := "/"; FOR i := 1 TO 13 DO long := long + long END; Kit.Open(1);   (* That is no path, so the job ends at once. *)
+  FOR i := 0 TO Files.MaxJobs + 10 DO
+    Kit.Start(t); Read(t, long, Kit.Later(), 1); ASSERT(Async.Cancel(Kit.it.tasks, t.id) = Async.Ok); ASSERT(Async.Take(Kit.it.tasks, t.id, ended) = Async.Ok)
+  END;
+  Kit.Close
+END Unseen;
+
+(* Stop and Async.Cancel. *)
+PROCEDURE Cancelled;
+BEGIN
+  Kit.Open(1); Kit.Start(t); Append(t, "stop", BYTES("1"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Stop;
+  Append(t, "stop", BYTES("2"::bytes), Kit.Later(), 1); Kit.Quiet(20); Kit.Start(u); Append(u, "stop", BYTES("3"::bytes), Kit.Later(), 2);
+  Kit.Start(v); Append(v, "stop", BYTES("4"::bytes), Kit.Later(), 3);
+  ASSERT(Files.Stop(Kit.it.files, Kit.it.tasks, u.id) = Async.Ok); Kit.Expect(u, 2, Async.Cancelled, 0); Kit.End(u);   (* it was waiting *)
+  ASSERT(Files.Stop(Kit.it.files, Kit.it.tasks, u.id) = Async.Invalid);
+  ASSERT(Files.Stop(Kit.it.files, Kit.it.tasks, t.id) = Async.Ok); Kit.Expect(t, 1, Async.Cancelled, Files.Uncertain);   (* a helper has it *)
+  ASSERT(Files.Explain(t) = "nobody knows whether it was written");
+  ASSERT(Async.Cancel(Kit.it.tasks, v.id) = Async.Ok); ASSERT(Async.Take(Kit.it.tasks, v.id, ended) = Async.Ok);
+  Read(t, "stop", Kit.Later(), 4); Kit.Go; Kit.Expect(t, 4, Async.Succeeded, 2);
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.data = BYTES("12"::bytes));   (* neither 3 nor 4 *)
+  (* A task that is cancelled when its answer is there, and one while a helper reads for it. *)
+  Read(t, "stop", Kit.Later(), 5); Kit.Quiet(0); Kit.Pause(200); ASSERT(Async.Cancel(Kit.it.tasks, t.id) = Async.Ok);
+  ASSERT(Async.Take(Kit.it.tasks, t.id, ended) = Async.Ok); Kit.Quiet(50); Kit.Close
+END Cancelled;
+
+(* More jobs than there is room for. *)
+PROCEDURE Crowd;
+VAR i, task: INTEGER; step: Async.Step; ids: ARRAY 1025 OF INTEGER;
+BEGIN
+  Kit.Open(2); Kit.Start(t); Append(t, "crowd", BYTES("1"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Park(t); Kit.Quiet(50); Kit.Stop;
+  FOR i := 0 TO Files.MaxJobs DO ASSERT(Async.Spawn(Kit.it.tasks, i, task) = Async.Ok); ids[i] := task END;
+  FOR i := 0 TO Files.MaxJobs - 1 DO
+    ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, 0, step) = Async.Ok); ASSERT(step.context = i);
+    ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, step, Kit.At("crowd"), 0, 1, Kit.Later(), i) = Async.Ok)
+  END;
+  ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, 0, step) = Async.Ok);
+  ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, step, Kit.At("crowd"), 0, 1, Kit.Later(), 5000) = Async.Full); ASSERT(Async.IsRunning(Kit.it.tasks, step));
+  ASSERT(Async.Cancel(Kit.it.tasks, ids[1000]) = Async.Ok); ASSERT(Async.Take(Kit.it.tasks, ids[1000], ended) = Async.Ok);   (* That makes room. *)
+  ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, step, Kit.At("crowd"), 0, 1, Kit.Later(), 5000) = Async.Ok); Kit.Go;
+  FOR i := 0 TO Files.MaxJobs - 1 DO   (* Nobody takes these results. *)
+    ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, Kit.Patience, step) = Async.Ok); ASSERT((step.outcome = Async.Succeeded) & (step.value = 1)); Kit.End(step)
+  END;
+  FOR i := 0 TO 1500 DO   (* So they take no room. *)
+    Kit.Start(u); ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, u, Kit.At("crowd"), 0, 1, Kit.Later(), 1) = Async.Ok); Kit.Expect(u, 1, Async.Succeeded, 1); Kit.End(u)
+  END;
+  Kit.Resume(t); Kit.End(t); Kit.Close
+END Crowd;
+
+(* Helpers are killed. *)
+PROCEDURE Killed;
+VAR big: BYTES; before: INTEGER;
+BEGIN
+  big := Kit.Pattern(250000, 5); before := Kit.Size("ended"); Kit.Open(1); Kit.Start(t); Append(t, "killed", BYTES("1"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1);
+  Kit.Mark("after"); Read(t, "killed", Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Until("ended", before + 1);
+  Append(t, "killed", BYTES("2"::bytes), Kit.Later(), 2); Kit.Expect(t, 2, Async.Succeeded, 1);   (* while it did nothing *)
+  ASSERT(Kit.Holds("killed", BYTES("12"::bytes))); Kit.Stop; Append(t, "killed", BYTES("3"::bytes), Kit.Later(), 3);
+  Kit.Start(u); Append(u, "other", BYTES("4"::bytes), Kit.Later(), 4); Kit.Quiet(20); Kit.Kill(1);
+  Kit.Expect(t, 3, Async.Failed, Files.Uncertain); Kit.Park(t); Kit.Expect(u, 4, Async.Succeeded, 1); Kit.End(u); Kit.Resume(t);   (* and the next job is done *)
+  ASSERT(Kit.Holds("killed", BYTES("12"::bytes)) & Kit.Holds("other", BYTES("4"::bytes)));
+  Kit.Stop; Read(t, "killed", Kit.Later(), 5); Kit.Quiet(20); Kit.Kill(1); Kit.Expect(t, 5, Async.Failed, Files.Lost);   (* a read *)
+  (* Killed before it has all of the data. *)
+  Read(t, "killed", Kit.Later(), 5); Kit.Expect(t, 5, Async.Succeeded, 2); Kit.Stop;
+  ASSERT(Files.Replace(Kit.it.files, Kit.it.tasks, t, Kit.At("killed"), big, Files.Quick, Kit.Later(), 6) = Async.Ok); Kit.Quiet(20);
+  Kit.Kill(1); Kit.Expect(t, 6, Async.Failed, Files.Lost); ASSERT(Kit.Holds("killed", BYTES("12"::bytes)));
+  Kit.End(t); Kit.Close
+END Killed;
+
+PROCEDURE Ends(VAR task: Async.Step; context, outcome, value: INTEGER);
+VAR step: Async.Step;
+BEGIN
+  ASSERT(AsyncIO.Next(Kit.it.poller, Kit.it.tasks, 0, step) = Async.Ok); ASSERT((step.id = task.id) & (step.context = context));
+  ASSERT((step.outcome = outcome) & (step.value = value)); task := step; Kit.End(step)
+END Ends;
+
+(* Close while tasks wait. *)
+PROCEDURE Closing;
+VAR big: BYTES; i: INTEGER;
+BEGIN
+  (* The helper gets the time to end its job. *)
+  Kit.Open(1); Kit.Start(t); Append(t, "close", BYTES("1"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Stop;
+  Append(t, "close", BYTES("2"::bytes), Kit.Later(), 2); Kit.Start(u); Append(u, "close", BYTES("3"::bytes), Kit.Later(), 3); Kit.Soon;
+  ASSERT(Files.Close(Kit.it.files, Kit.it.poller, Kit.it.tasks, Kit.Patience) = Async.Ok);
+  ASSERT(Files.Close(Kit.it.files, Kit.it.poller, Kit.it.tasks, 0) = Async.Invalid); ASSERT(Files.Take(Kit.it.files, t, r) = Async.Invalid);
+  Ends(u, 3, Async.Cancelled, 0); Ends(t, 2, Async.Succeeded, 1); ASSERT(Kit.Holds("close", BYTES("12"::bytes))); Kit.Shut;   (* done in time *)
+  (* It does not get it. *)
+  Kit.Open(2); Kit.Start(t); Append(t, "close", BYTES("3"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Park(t); Kit.Quiet(200); Kit.Stop; Kit.Resume(t);
+  Append(t, "close", BYTES("4"::bytes), Kit.Later(), 2); Kit.Start(u); Read(u, "log", Kit.Later(), 3); Kit.Quiet(20);
+  i := AsyncIO.Later(5 * Kit.Second); ASSERT(Files.Close(Kit.it.files, Kit.it.poller, Kit.it.tasks, 50) = Async.Ok); ASSERT(AsyncIO.Now() < i);   (* not much later *)
+  ASSERT(AsyncIO.Next(Kit.it.poller, Kit.it.tasks, 0, v) = Async.Ok); ASSERT((v.id = t.id) & (v.outcome = Async.Cancelled) & (v.value = Files.Uncertain)); Kit.End(v);
+  Ends(u, 3, Async.Cancelled, 0); ASSERT(Kit.Holds("close", BYTES("123"::bytes))); Kit.Shut;
+  (* It has a part of the data. *)
+  big := Kit.Pattern(250000, 9); Kit.Open(1); Kit.Start(t); Append(t, "close", BYTES("4"::bytes), Kit.Later(), 1); Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Stop;
+  ASSERT(Files.Replace(Kit.it.files, Kit.it.tasks, t, Kit.At("close"), big, Files.Quick, Kit.Later(), 6) = Async.Ok); Kit.Quiet(20); Kit.Soon;
+  ASSERT(Files.Close(Kit.it.files, Kit.it.poller, Kit.it.tasks, AsyncIO.Forever) = Async.Ok); Ends(t, 6, Async.Cancelled, 0);
+  ASSERT(Kit.Holds("close", BYTES("1234"::bytes))); Kit.Shut;
+  (* The runtime has ended before. *)
+  Kit.Open(1); Kit.Start(t); Read(t, "close", Kit.Later(), 1); ASSERT(Async.Shutdown(Kit.it.tasks) = Async.Ok);
+  ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, 0, v) = Async.Closed);
+  ASSERT(Files.Close(Kit.it.files, Kit.it.poller, Kit.it.tasks, Kit.Patience) = Async.Ok);
+  ASSERT(Async.Take(Kit.it.tasks, t.id, ended) = Async.Ok); ASSERT(Async.Drain(Kit.it.tasks, ended) = Async.Closed); ASSERT(AsyncIO.Close(Kit.it.poller, Kit.it.tasks) = Async.Ok)
+END Closing;
+
+(* A program for Orphaned: it waits for its end with one job handed over and one half. *)
+PROCEDURE Orphan*;
+VAR big: BYTES; before: INTEGER;
+BEGIN
+  before := Kit.Size("hello"); big := Kit.Pattern(250000, 3); Kit.Open(2); Kit.Start(t); Append(t, "tail", BYTES("1"::bytes), Kit.Later(), 1);
+  Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Park(t); Kit.Until("hello", before + 2); Kit.Quiet(200); Kit.Stop; Kit.Resume(t);
+  Append(t, "tail", BYTES("2"::bytes), AsyncIO.Never, 1); Kit.Start(u);
+  ASSERT(Files.Replace(Kit.it.files, Kit.it.tasks, u, Kit.At("kept"), big, Files.Quick, AsyncIO.Never, 1) = Async.Ok); Kit.Quiet(50);
+  Kit.Mark("armed"); Kit.Quiet(Kit.Patience)
+END Orphan;
+
+(* The program is killed. What was handed over whole is done, the rest is not, and the helpers end by themselves. *)
+PROCEDURE Orphaned;
+VAR child: Children.Child; args: ARRAY 1 OF STRING; outcome: Children.Outcome; before: INTEGER;
+BEGIN
+  Kit.Write("kept", BYTES("old"::bytes)); before := Kit.Size("ended"); args[0] := "orphan"; ASSERT(Children.Start(child, Kit.Program(), args, 1) = Children.Ok);
+  Kit.Until("armed", 1); ASSERT(Children.Kill(child) = Children.Ok); ASSERT(Children.Wait(child, Kit.Patience, outcome) = Children.Ok);
+  Kit.Go; Kit.Until("ended", before + 2); ASSERT(Kit.Holds("tail", BYTES("12"::bytes))); ASSERT(Kit.Holds("kept", BYTES("old"::bytes)))
+END Orphaned;
+
+PROCEDURE All*;
+BEGIN
+  Kit.Write("relay", BYTES("x"::bytes)); Meanwhile; Order; Apart; TooLate; Unseen; Cancelled; Crowd; Killed; Closing; Orphaned;
+  Kit.Only(" relay hello kill after ended armed log order one late stop crowd killed other close tail kept ")   (* no unfinished file *)
+END All;
+
+(* These two wait for deadlines, so they take a while, and run.capt runs them apart. *)
+PROCEDURE Deadlines*;
+BEGIN Kit.Write("relay", BYTES("x"::bytes)); InTime; Kit.Only(" relay hello ended time ")
+END Deadlines;
+
+PROCEDURE Dead*;
+BEGIN Kit.Write("relay", BYTES("x"::bytes)); Passed; Kit.Only(" relay hello kill after ended passed ")
+END Dead;
+
+(* For run.capt, which looks for processes that Close has left: this one stays for a while after Close. One helper was idle and one had to be killed. *)
+PROCEDURE Linger*;
+VAR i: INTEGER;
+BEGIN
+  Kit.Open(2); Kit.Start(t); FOR i := 1 TO 2 DO Append(t, "log", BYTES("a"::bytes), Kit.Later(), i); Kit.Expect(t, i, Async.Succeeded, 1) END;
+  ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, Kit.At("log"), 0, 1, AsyncIO.Never, 3) = Async.Ok);
+  ASSERT(Files.Close(Kit.it.files, Kit.it.poller, Kit.it.tasks, 0) = Async.Ok); Ends(t, 3, Async.Cancelled, 0); Kit.Shut;
+  Kit.Mark("closed"); Kit.Until("go", 1); Kit.Mark("gone")
+END Linger;
+END Trouble.

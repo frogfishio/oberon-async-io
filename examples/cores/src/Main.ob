@@ -1,12 +1,13 @@
 (* A server that uses several cores: one process for each, all of them take clients at one address, and the system shares the clients out.
-   This process only watches the others and starts one again when it has ended. Try it: nc 127.0.0.1 7008, several times. Linux only:
-   macOS gives all clients to one process. It takes another address as argument. *)
+   This process only watches the others, says how one has ended, and starts it again. Try it: nc 127.0.0.1 7008, several times. Linux only:
+   macOS gives all clients to one process. It takes another address as argument.
+   Ctrl-C ends them all. If only this process is killed, the others go on. *)
 MODULE Main;
-IMPORT Server, IO, Process, Children := Process.Children, Text, Console := IO.Console;
+IMPORT Server, Async, AsyncIO, IO, Process, Children := Process.Children, Text, Console := IO.Console;
 
 CONST Processes = 4;   (* as many as the computer has cores, or fewer *)
 
-VAR children: ARRAY Processes OF Children.Child; address: STRING;
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; children: ARRAY Processes OF Children.Child; address: STRING;
 
 (* The same program again, with its number and the address as arguments. *)
 PROCEDURE Start(i: INTEGER);
@@ -16,20 +17,40 @@ BEGIN
   ASSERT(Children.Start(children[i], program, arguments, 2) = Children.Ok)
 END Start;
 
-PROCEDURE main(): INTEGER;
-VAR number: STRING; i: INTEGER; outcome: Children.Outcome;
+PROCEDURE How(outcome: Children.Outcome): STRING;
+VAR text: STRING;
 BEGIN
-  IF Process.Argument(1, address) = Process.Ok THEN ASSERT(Process.Argument(0, number) = Process.Ok); Server.Run(number, address)
+  IF Children.Kind(outcome) = Children.Exited THEN text := "with status " + Text.FromInt(Children.Code(outcome))
+  ELSIF Children.Kind(outcome) = Children.Signalled THEN text := "by signal " + Text.FromInt(Children.Code(outcome))
+  ELSE text := "and nobody knows how"
+  END
+RETURN text
+END How;
+
+(* Each process has a task. The context is its number while it runs, and Processes more when it is to start. The second before a new start keeps
+   a process that always fails at once from being started again and again without a rest. *)
+PROCEDURE Watch(step: Async.Step);
+VAR i, status: INTEGER; outcome: Children.Outcome;
+BEGIN
+  i := step.context MOD Processes; IF step.context >= Processes THEN Start(i) END;
+  status := Children.Wait(children[i], 0, outcome);
+  IF status = Children.Ok THEN
+    ASSERT(Console.PrintLine("process " + Text.FromInt(i) + " has ended " + How(outcome) + ", and starts again in a second") = IO.Ok);
+    ASSERT(AsyncIO.Sleep(poller, tasks, step, 1000, i + Processes) = Async.Ok)
+  ELSE ASSERT(status = Children.Pending); ASSERT(AsyncIO.Sleep(poller, tasks, step, 250, i) = Async.Ok)
+  END
+END Watch;
+
+PROCEDURE main(): INTEGER;
+VAR number: STRING; i, task: INTEGER; step: Async.Step;
+BEGIN
+  IF Process.ArgumentCount() = 2 THEN
+    ASSERT(Process.Argument(0, number) = Process.Ok); ASSERT(Process.Argument(1, address) = Process.Ok); Server.Run(number, address)
   ELSE
-    IF Process.Argument(0, address) # Process.Ok THEN address := "127.0.0.1:7008" END;
-    FOR i := 0 TO Processes - 1 DO Start(i) END;
-    WHILE TRUE DO
-      FOR i := 0 TO Processes - 1 DO
-        IF Children.Wait(children[i], 250, outcome) = Children.Ok THEN
-          ASSERT(Console.PrintLine("process " + Text.FromInt(i) + " has ended, so it starts again") = IO.Ok); Start(i)
-        END
-      END
-    END
+    IF Process.ArgumentCount() = 0 THEN address := "127.0.0.1:7008" ELSE ASSERT(Process.Argument(0, address) = Process.Ok) END;
+    ASSERT(Async.Open(tasks, Processes) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+    FOR i := 0 TO Processes - 1 DO ASSERT(Async.Spawn(tasks, i + Processes, task) = Async.Ok) END;
+    WHILE TRUE DO ASSERT(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok); Watch(step) END
   END
 RETURN 1
 END main;

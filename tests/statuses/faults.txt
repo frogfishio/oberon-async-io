@@ -1,0 +1,133 @@
+# id|example|file|what is there|what is put there|what the judge then says, or "passes". statuses.sh says how it is read.
+# A status in an ASSERT: one place for each procedure. The number that comes is 3 more than the right one, or the answer is the opposite.
+io-console-printline|child|Main.ob|Console.PrintLine(line)|(Console.PrintLine(line) + 3)|assertion failed
+asyncio-awaitreadable|child|Main.ob|AsyncIO.AwaitReadable(poller, tasks, step, child, AsyncIO.Never, Ended)|(AsyncIO.AwaitReadable(poller, tasks, step, child, AsyncIO.Never, Ended) + 3)|assertion failed
+async-complete|child|Main.ob|Async.Complete(tasks, step, Async.Succeeded, 0)|(Async.Complete(tasks, step, Async.Succeeded, 0) + 3)|assertion failed
+host-workers-spawn|child|Main.ob|Workers.Spawn(child, output, input, program, "child")|(Workers.Spawn(child, output, input, program, "child") + 3)|assertion failed
+host-workers-close|child|Main.ob|Workers.Close(output)|(Workers.Close(output) + 3)|assertion failed
+asyncio-sleep|child|Main.ob|AsyncIO.Sleep(poller, tasks, step, 300, step.context + 1)|(AsyncIO.Sleep(poller, tasks, step, 300, step.context + 1) + 3)|assertion failed
+async-open|child|Main.ob|Async.Open(tasks, 2)|(Async.Open(tasks, 2) + 3)|assertion failed
+asyncio-open|child|Main.ob|AsyncIO.Open(poller)|(AsyncIO.Open(poller) + 3)|assertion failed
+process-programname|child|Main.ob|Process.ProgramName(program)|(Process.ProgramName(program) + 3)|assertion failed
+async-spawn|child|Main.ob|Async.Spawn(tasks, Start, task)|(Async.Spawn(tasks, Start, task) + 3)|assertion failed
+async-status|child|Main.ob|Async.Status(tasks, task)|(Async.Status(tasks, task) + 3)|assertion failed
+asyncio-reserve|library|Lines.ob|AsyncIO.Reserve(poller, tasks, key)|(AsyncIO.Reserve(poller, tasks, key) + 3)|assertion failed
+async-cancel|library|Lines.ob|Async.Cancel(tasks, own.id)|(Async.Cancel(tasks, own.id) + 3)|assertion failed
+async-take|library|Lines.ob|Async.Take(tasks, own.id, ended)|(Async.Take(tasks, own.id, ended) + 3)|assertion failed
+asyncio-release|library|Lines.ob|AsyncIO.Release(poller, tasks, key)|(AsyncIO.Release(poller, tasks, key) + 3)|assertion failed
+asyncio-close|library|Main.ob|AsyncIO.Close(poller, tasks)|(AsyncIO.Close(poller, tasks) + 3)|assertion failed
+asyncio-files-replace|files|Main.ob|Files.Replace(files, tasks, step, path, BYTES("buy milk\n"::bytes), Files.Durable, AsyncIO.Never, Saved)|(Files.Replace(files, tasks, step, path, BYTES("buy milk\n"::bytes), Files.Durable, AsyncIO.Never, Saved) + 3)|assertion failed
+asyncio-files-readall|files|Main.ob|Files.ReadAll(files, tasks, step, path, 1000000, AsyncIO.Never, Loaded)|(Files.ReadAll(files, tasks, step, path, 1000000, AsyncIO.Never, Loaded) + 3)|assertion failed
+asyncio-files-take|files|Main.ob|Files.Take(files, step, result)|(Files.Take(files, step, result) + 3)|assertion failed
+process-argument|files|Main.ob|Process.Argument(0, path)|(Process.Argument(0, path) + 3)|assertion failed
+asyncio-files-open|files|Main.ob|Files.Open(files, poller, tasks, 2)|(Files.Open(files, poller, tasks, 2) + 3)|assertion failed
+asyncio-files-close|files|Main.ob|Files.Close(files, poller, tasks, Patience)|(Files.Close(files, poller, tasks, Patience) + 3)|assertion failed
+async-await|turns|Main.ob|Async.Await(tasks, step, question, Answered)|(Async.Await(tasks, step, question, Answered) + 3)|assertion failed
+async-resolve|turns|Main.ob|Async.Resolve(tasks, question, Async.Succeeded, 7)|(Async.Resolve(tasks, question, Async.Succeeded, 7) + 3)|assertion failed
+async-start|turns|Main.ob|Async.Start(tasks, question)|(Async.Start(tasks, question) + 3)|assertion failed
+net-udp-sendto|ask|Main.ob|UDP.SendTo(server, from, question, 0, n)|(UDP.SendTo(server, from, question, 0, n) + 3)|assertion failed
+asyncio-awaitmessage|ask|Main.ob|AsyncIO.AwaitMessage(poller, tasks, step, server, AsyncIO.Never, Serve)|(AsyncIO.AwaitMessage(poller, tasks, step, server, AsyncIO.Never, Serve) + 3)|assertion failed
+net-ip-parseendpoint|ask|Main.ob|IP.ParseEndpoint("127.0.0.1:0", any)|~IP.ParseEndpoint("127.0.0.1:0", any)|assertion failed
+net-udp-bind|ask|Main.ob|UDP.Bind(server, any)|(UDP.Bind(server, any) + 3)|assertion failed
+net-udp-port|ask|Main.ob|UDP.Port(server, port)|(UDP.Port(server, port) + 3)|assertion failed
+net-ip-makeendpoint|ask|Main.ob|IP.MakeEndpoint(ip, port, address)|~IP.MakeEndpoint(ip, port, address)|assertion failed
+asyncio-next|ask|Main.ob|AsyncIO.Next(poller, tasks, AsyncIO.Forever, step)|(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) + 3)|assertion failed
+asyncio-awaitread|client|Main.ob|AsyncIO.AwaitRead(poller, tasks, step, stream, deadline, state)|(AsyncIO.AwaitRead(poller, tasks, step, stream, deadline, state) + 3)|assertion failed
+asyncio-awaitwrite|client|Main.ob|AsyncIO.AwaitWrite(poller, tasks, step, stream, deadline, state)|(AsyncIO.AwaitWrite(poller, tasks, step, stream, deadline, state) + 3)|assertion failed
+asyncio-awaitclient|echo|Main.ob|AsyncIO.AwaitClient(poller, tasks, step, listener, AsyncIO.Never, Welcome)|(AsyncIO.AwaitClient(poller, tasks, step, listener, AsyncIO.Never, Welcome) + 3)|assertion failed
+net-tcp-close|echo|Main.ob|TCP.Close(client.stream)|(TCP.Close(client.stream) + 3)|assertion failed
+net-tcp-listen|echo|Main.ob|TCP.Listen(listener, here, 64)|(TCP.Listen(listener, here, 64) + 3)|assertion failed
+process-children-start|cores|Main.ob|Children.Start(children[i], program, arguments, 2)|(Children.Start(children[i], program, arguments, 2) + 3)|assertion failed
+net-tcp-listenshared|cores|Server.ob|TCP.ListenShared(listener, here, 64)|(TCP.ListenShared(listener, here, 64) + 3)|assertion failed
+bytes-managed-freeze|readme|Main.ob|Managed.Freeze(block, 10, data)|(Managed.Freeze(block, 10, data) + 3)|assertion failed
+bytes-managed-copyfrom|readme|Main.ob|Managed.CopyFrom(|~Managed.CopyFrom(|assertion failed
+async-suspend|library|Lines.ob|rc := H.ReadSome(output, block, 0, LEN(block), n)<AND>Async.Suspend(tasks, own, 0)|rc := H.ReadSome(output, block, 0, LEN(block), n); IF n > 0 THEN rc := End END<AND>(Async.Suspend(tasks, own, 0) + 3)|assertion failed
+# The end of the input of a second process. 0: it goes on. 1: the end, as in every run. 3, nothing there just now, and 6, a failure: its parent sees it.
+child-read-ok|child|Main.ob|REPEAT status := C.ReadSome(block, 0, LEN(block), n) UNTIL|REPEAT IF ticks = 0 THEN ticks := 1; status := 0 ELSE status := C.ReadSome(block, 0, LEN(block), n) END UNTIL|passes
+child-read-wait|child|Main.ob|status := C.ReadSome(block, 0, LEN(block), n)|status := 3|the child ended with status 13
+child-read-fails|child|Main.ob|status := C.ReadSome(block, 0, LEN(block), n)|status := 6|the child ended with status 16
+child-read-seen|child|Main.ob|status := C.ReadSome(block, 0, LEN(block), n)|status := 6|assertion failed
+library-read-ok|library|Main.ob|REPEAT status := C.ReadSome(block, 0, LEN(block), n) UNTIL<AND>VAR tasks:|REPEAT IF once THEN status := C.ReadSome(block, 0, LEN(block), n) ELSE once := TRUE; status := 0 END UNTIL<AND>VAR once: BOOLEAN; tasks:|passes
+library-read-wait|library|Main.ob|status := C.ReadSome(block, 0, LEN(block), n)|status := 3|assertion failed
+library-read-fails|library|Main.ob|status := C.ReadSome(block, 0, LEN(block), n)|status := 6|assertion failed
+# A child that has ended, or not quite.
+child-reap-later|child|Main.ob|status := Workers.Reap(child, code)<AND>VAR tasks:|IF once THEN status := Workers.Reap(child, code) ELSE once := TRUE; status := NotYet END<AND>VAR once: BOOLEAN; tasks:|passes
+child-reap-fails|child|Main.ob|status := Workers.Reap(child, code)|status := 6|assertion failed
+child-outcome|child|Main.ob|step.outcome = Async.Succeeded|step.outcome + 1 = Async.Succeeded|assertion failed
+library-reap-later|library|Lines.ob|rc := H.Reap(child, code)|IF code = 0 THEN code := 1; rc := Again ELSE rc := H.Reap(child, code) END|passes
+library-reap-fails|library|Lines.ob|rc := H.Reap(child, code)|rc := 6|assertion failed
+# What a second process says: it ends early, or cannot be read.
+library-output-end|library|Lines.ob|rc := H.ReadSome(output, block, 0, LEN(block), n)|rc := H.ReadSome(output, block, 0, LEN(block), n); IF n > 0 THEN rc := End END|passes
+library-output-fails|library|Lines.ob|rc := H.ReadSome(output, block, 0, LEN(block), n)|n := 0; rc := 6|assertion failed
+library-outcome|library|Lines.ob|given.outcome # Async.Failed|given.outcome + Async.Failed # Async.Failed|assertion failed
+# Next says something that nobody expects.
+child-next|child|Main.ob|status := AsyncIO.Next(poller, tasks, AsyncIO.Forever, step)|status := AsyncIO.Broken|assertion failed
+library-next|library|Lines.ob|status := AsyncIO.NextReserved(poller, tasks, key, AsyncIO.Forever, ORD(waits & said), given)|status := AsyncIO.Broken|assertion failed
+files-next|files|Main.ob|status := Files.Next(files, poller, tasks, AsyncIO.Forever, step)|status := AsyncIO.Broken|assertion failed
+turns-next|turns|Main.ob|AsyncIO.Next(poller, tasks, AsyncIO.Forever, step)|(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) + 3)|assertion failed
+client-next|client|Main.ob|AsyncIO.Next(poller, tasks, AsyncIO.Forever, step)|(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) + 3)|assertion failed
+echo-next|echo|Main.ob|AsyncIO.Next(poller, tasks, AsyncIO.Forever, step)|(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) + 3)|the server said:
+cores-next|cores|Server.ob|AsyncIO.Next(poller, tasks, AsyncIO.Forever, step)|(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) + 3)|the servers said:
+readme-next-some|readme|Main.ob|status := AsyncIO.Next(poller, tasks, AsyncIO.Forever, step);|IF own < 4 THEN INC(own); status := AsyncIO.Broken ELSE status := AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) END;|passes
+readme-next-all|readme|Main.ob|status := AsyncIO.Next(poller, tasks, AsyncIO.Forever, step);|status := AsyncIO.Broken;|the system refused to watch this
+readme-files-next|readme|Main.ob|status := Files.Next(files, poller, tasks, AsyncIO.Forever, step)|status := AsyncIO.Broken|assertion failed
+readme-reserved|readme|Main.ob|status := AsyncIO.NextReserved(poller, tasks, key, AsyncIO.Forever, own, step)|status := AsyncIO.Broken|assertion failed
+# Files: what a job came to, and the text of README.md.
+files-serve|files|Main.ob|~Files.Serve()|~Files.Serve() & FALSE|it prints:
+files-read-fails|files|Main.ob|Files.ReadAll(files, tasks, step, path,|Files.ReadAll(files, tasks, step, path + ".none",|exit status 1
+files-status|files|Main.ob|Async.Status(tasks, task) # |Async.Status(tasks, task) + 1 # |exit status 1
+readme-serve|readme|Main.ob|~Files.Serve()|~Files.Serve() & FALSE|it prints:
+readme-read-fails|readme|Main.ob|"notes.txt"|"none.txt"|there is no such file or folder
+readme-decode|readme|Main.ob|Text.Decode(result.data, line, at) # 0|Text.Decode(result.data, line, at) + 1 # 0|no UTF-8
+# The answer of a future.
+turns-value|turns|Main.ob|48 + step.value|49 + step.value|it prints:
+# UDP: a false alarm, or a failure, on both sides; a wait that ended for another reason than the time; a task that failed.
+ask-server-wait|ask|Main.ob|status := UDP.ReceiveFrom(server, question, 0, LEN(question), from, n)<AND>VAR tasks:|IF once THEN status := UDP.ReceiveFrom(server, question, 0, LEN(question), from, n) ELSE once := TRUE; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+ask-server-fails|ask|Main.ob|status := UDP.ReceiveFrom(server, question, 0, LEN(question), from, n)|status := IO.Failed|assertion failed
+ask-client-wait|ask|Main.ob|status := UDP.ReceiveFrom(client, answer, 0, LEN(answer), from, n)<AND>VAR tasks:|IF once THEN status := UDP.ReceiveFrom(client, answer, 0, LEN(answer), from, n) ELSE once := TRUE; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+ask-client-fails|ask|Main.ob|status := UDP.ReceiveFrom(client, answer, 0, LEN(answer), from, n)|status := IO.Failed|assertion failed
+ask-value|ask|Main.ob|step.value = AsyncIO.TimedOut|step.value + 1 = AsyncIO.TimedOut|assertion failed
+ask-outcome|ask|Main.ob|Async.Complete(tasks, step, Async.Succeeded, 0)|Async.Complete(tasks, step, Async.Failed, 0)|assertion failed
+ask-take|ask|Main.ob|Async.Take(tasks, asker, result) = Async.Empty|Async.Take(tasks, asker, result) + 3 = Async.Empty|assertion failed
+# TCP, the client. It says that the connection failed, and its judge, that this is wrong.
+client-connect-ok|client|Main.ob|status := TCP.Connect(stream, server);|status := TCP.Connect(stream, server); WHILE status = IO.WouldBlock DO status := TCP.Finish(stream) END;|passes
+client-connect-fails|client|Main.ob|status := TCP.Connect(stream, server)|status := IO.Failed|slow server: the connection failed
+client-finish-wait|client|Main.ob|status := TCP.Finish(stream)<AND>VAR tasks:|IF once THEN status := TCP.Finish(stream) ELSE once := TRUE; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+client-finish-fails|client|Main.ob|status := TCP.Finish(stream)|status := IO.Failed|slow server: the connection failed
+client-write-wait|client|Main.ob|status := TCP.WriteSome(stream, data, sent, Count - sent, n)<AND>VAR tasks:|IF once THEN status := TCP.WriteSome(stream, data, sent, Count - sent, n) ELSE once := TRUE; n := 0; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+client-write-fails|client|Main.ob|status := TCP.WriteSome(stream, data, sent, Count - sent, n)|n := 0; status := IO.Failed|slow server: the connection failed
+client-read-wait|client|Main.ob|status := TCP.ReadSome(stream, back, got, Count - got, n)<AND>VAR tasks:|IF once THEN status := TCP.ReadSome(stream, back, got, Count - got, n) ELSE once := TRUE; n := 0; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+client-read-fails|client|Main.ob|status := TCP.ReadSome(stream, back, got, Count - got, n)|n := 0; status := IO.Failed|slow server: the connection failed
+client-read-end|client|Main.ob|status := TCP.ReadSome(stream, back, got, Count - got, n)|n := 0; status := IO.End|slow server: the connection failed
+client-close-none|client|Main.ob|status := TCP.Close(stream)|status := TCP.Close(stream); status := IO.Closed|passes
+client-close-fails|client|Main.ob|status := TCP.Close(stream)|status := TCP.Close(stream); status := IO.Failed|assertion failed
+# A process of the server that cannot be watched.
+cores-wait-fails|cores|Main.ob|status := Children.Wait(children[i], 0, outcome)|status := Children.Failed|assertion failed
+# TCP, the server echo: a false alarm, a failure that is over later, one that ends the client, and a client that is silent for too long.
+echo-accept-wait|echo|Main.ob|status := TCP.Accept(listener, clients[i].stream)<AND>VAR tasks:|IF once THEN status := TCP.Accept(listener, clients[i].stream) ELSE once := TRUE; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+echo-accept-fails|echo|Main.ob|status := TCP.Accept(listener, clients[i].stream)<AND>VAR tasks:|IF once THEN status := TCP.Accept(listener, clients[i].stream) ELSE once := TRUE; status := IO.Failed END<AND>VAR once: BOOLEAN; tasks:|passes
+echo-write-wait|echo|Main.ob|status := TCP.WriteSome(client.stream, client.data, client.first, client.count, n)<AND>VAR tasks:|IF once THEN status := TCP.WriteSome(client.stream, client.data, client.first, client.count, n) ELSE once := TRUE; n := 0; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+echo-write-fails|echo|Main.ob|status := TCP.WriteSome(client.stream, client.data, client.first, client.count, n)|n := 0; status := IO.Failed|the server said:
+echo-read-wait|echo|Main.ob|status := TCP.ReadSome(client.stream, client.data, 0, Size, n)<AND>VAR tasks:|IF once THEN status := TCP.ReadSome(client.stream, client.data, 0, Size, n) ELSE once := TRUE; n := 0; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+echo-read-fails|echo|Main.ob|status := TCP.ReadSome(client.stream, client.data, 0, Size, n)|n := 0; status := IO.Failed|the server said:
+echo-read-end|echo|Main.ob|status := TCP.ReadSome(client.stream, client.data, 0, Size, n)|n := 0; status := IO.End|the server said:
+echo-outcome|echo|Main.ob|AsyncIO.AwaitRead(poller, tasks, step, client.stream, AsyncIO.Later(Patience), |AsyncIO.AwaitRead(poller, tasks, step, client.stream, AsyncIO.Later(0), |the server said:
+# TCP, the server cores: a false alarm, a failure that is over later, one that ends the client, and a client that is silent for too long.
+cores-accept-wait|cores|Server.ob|status := TCP.Accept(listener, clients[i].stream)<AND>VAR tasks:|IF once THEN status := TCP.Accept(listener, clients[i].stream) ELSE once := TRUE; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+cores-accept-fails|cores|Server.ob|status := TCP.Accept(listener, clients[i].stream)<AND>VAR tasks:|IF once THEN status := TCP.Accept(listener, clients[i].stream) ELSE once := TRUE; status := IO.Failed END<AND>VAR once: BOOLEAN; tasks:|passes
+cores-write-wait|cores|Server.ob|status := TCP.WriteSome(client.stream, client.data, client.first, client.count, n)<AND>VAR tasks:|IF once THEN status := TCP.WriteSome(client.stream, client.data, client.first, client.count, n) ELSE once := TRUE; n := 0; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+cores-write-fails|cores|Server.ob|status := TCP.WriteSome(client.stream, client.data, client.first, client.count, n)|n := 0; status := IO.Failed|the servers said:
+cores-read-wait|cores|Server.ob|status := TCP.ReadSome(client.stream, client.data, 0, Size, n)<AND>VAR tasks:|IF once THEN status := TCP.ReadSome(client.stream, client.data, 0, Size, n) ELSE once := TRUE; n := 0; status := IO.WouldBlock END<AND>VAR once: BOOLEAN; tasks:|passes
+cores-read-fails|cores|Server.ob|status := TCP.ReadSome(client.stream, client.data, 0, Size, n)|n := 0; status := IO.Failed|the servers said:
+cores-read-end|cores|Server.ob|status := TCP.ReadSome(client.stream, client.data, 0, Size, n)|n := 0; status := IO.End|the servers said:
+cores-outcome|cores|Server.ob|IF step.outcome = Async.Failed|IF step.outcome + Async.Failed = Async.Failed|the servers said:
+asyncio-awaitagain|ask|Main.ob|Send; ASSERT(AsyncIO.AwaitAgain(poller, tasks, step, deadline, Answered)|Send; ASSERT((AsyncIO.AwaitAgain(poller, tasks, step, deadline, Answered) + 3)|assertion failed
+echo-accept-closed|echo|Main.ob|status := TCP.Accept(listener, clients[i].stream)|status := IO.Closed|assertion failed
+cores-accept-closed|cores|Server.ob|status := TCP.Accept(listener, clients[i].stream)|status := IO.Closed|assertion failed
+cores-kind|cores|Main.ob|Children.Kind(outcome) = Children.Signalled|Children.Kind(outcome) + 1 = Children.Signalled|how it was killed is not said
+cores-code|cores|Main.ob|"by signal " + Text.FromInt(Children.Code(outcome))|"by signal " + Text.FromInt(Children.Code(outcome) + 1)|how it was killed is not said
+# A process that writes without end, from the beginning or after the end of its input, and one that does not end.
+library-writes|library|Main.ob|REPEAT status := C.ReadSome(block, 0, LEN(block), n) UNTIL|REPEAT status := Console.PrintLine("and more") UNTIL|assertion failed
+library-writes-late|library|Main.ob|IF status = 1 THEN status := 0 END|REPEAT status := Console.PrintLine("and more") UNTIL status # 0;|assertion failed
+library-stays|library|Lines.ob|ASSERT(H.Close(input) = 0); <AND>Patience = 30000|<AND>Patience = 100|assertion failed
+host-workers-kill|library|Lines.ob|(rc = Again) & (AsyncIO.Now() > until) THEN ASSERT(H.Kill(child) = 0)|TRUE THEN ASSERT(H.Kill(child) + 3 = 0)|assertion failed

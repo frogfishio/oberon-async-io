@@ -1,0 +1,157 @@
+;; Runs the tests of AsyncIO.Files from outside: each with a limit of time, in a folder of its own, and what a program in Oberon cannot do for itself:
+;; files without permissions, a pipe with a name, and a look at the processes that are left. In a clone of this repository:
+;;
+;;   oberon build --member tests/files -o /tmp/files-tests/files
+;;   oberon build --member tests/files-forgotten -o /tmp/files-tests/forgotten
+;;   captain build tests/files/run.capt -o /tmp/files-tests/run.capb
+;;   captain run /tmp/files-tests/run.capb all folder=/tmp/files-tests pipe=yes --allow-exec --allow-write /tmp/files-tests
+;;
+;; `pipe`: "no" if the compiler is Oberon 1.2.0. There IO.Files itself waits for ever when it opens a pipe with a name, and so would a helper.
+;; `folder` is a whole path. The harness makes a folder `work` there and removes it. The first failure ends the run, with a status other than 0.
+module AsyncIO::FilesTests.
+
+struct Said { ok: bool, out: Text }.
+
+run words: List[Text] -> Said [
+  o := exec program: "env"#path args: words timeout: 3min stdoutLimit: 16MiB stderrLimit: 16MiB checkExit: false.
+  ret Said { ok: (o success), out: (((o stdout) append: (o stderr)) trimmed) }.
+].
+
+;; It must end with 0.
+must words: List[Text] -> Text [
+  o := run words: words.
+  (o ok) ifFalse: [ x := fail text: (((words join: " ") append: ": ") append: (o out)) ].
+  ret (o out).
+].
+
+fail text: Text -> Text [ x := exec program: "sh"#path args: #( "-c", "printf %s \"$1\" >&2; exit 1", "sh", text ) checkExit: true. ret "". ].
+
+there path: Text -> bool [ ret ((run words: #( "test", "-e", path )) ok). ].
+
+;; What still runs of the programs in this folder: the number of the process, of its parent, and its command.
+left folder: Text -> List[Text] [
+  out := List empty: Text.
+  ((must words: #( "ps", "-axo", "pid=,ppid=,args=" )) lines) forEach: [ :l |
+    ((l contains: folder) & ((l contains: "captain") = false)) ifTrue: [ out := out push: (l trimmed) ]. ].
+  ret out.
+].
+
+;; Helpers end by themselves soon after their program. Then nothing may be left. One look is not enough to say so: while a process begins or ends, ps gives its name
+;; alone, without the folder, so the last moment of a program and the first one of its helper can hide both. So nothing must be seen in five looks, one after the other.
+;; macOS also looks at each new file before its first instruction runs, one file after the other. If many are new, a helper stands there for seconds, and ends then.
+clean folder: Text -> Text [
+  i := 0. quiet := 0. rest := left folder: folder.
+  [ (i < 300) & (quiet < 5) ] whileTrue: [
+    rest := left folder: folder.
+    ((rest count) = 0) ifTrue: [ quiet := quiet + 1. ] ifFalse: [ quiet := 0. ].
+    x := must words: #( "sleep", "0.1" ). i := i + 1. ].
+  (quiet = 5) ifFalse: [ x := fail text: ("still running: " append: (rest join: "\n")) ].
+  ret "".
+].
+
+export all folder: Text pipe: Text -> Text [
+  #( "plain", "trouble", "deadlines", "dead", "bad", "slow", "slow-later" ) forEach: [ :name | x := suite name: name folder: folder. ].
+  x := outside folder: folder pipe: pipe.
+  x := unserved folder: folder.
+  ret "tests/files: all passed".
+].
+
+;; One part of what the program does alone.
+export suite name: Text folder: Text -> Text [
+  work := folder append: "/work".
+  x := must words: #( "mkdir", work ).
+  x := must words: #( "-C", work, (folder append: "/files"), name ).
+  x := clean folder: folder.
+  x := must words: #( "rm", "-r", work ).
+  ret ("tests/files: " append: name) append: " passed".
+].
+
+;; What needs help from outside.
+export outside folder: Text pipe: Text -> Text [
+  files := folder append: "/files". work := folder append: "/work".
+  x := must words: #( "mkdir", work ).
+
+  ;; The path from the root.
+  x := must words: #( "-C", work, files, "absolute", work ).
+
+  ;; Started by a name without a folder. The system finds it through PATH, and so must the program: in the second folder, and in the current one, which an
+  ;; empty part means.
+  here := work append: "/here".
+  x := must words: #( "mkdir", here ). x := must words: #( "cp", files, (here append: "/tests") ).
+  x := must words: #( "-C", work, ((("PATH=/no/such/folder:" append: here) append: ":") append: "/bin"), "tests", "absolute", work ).
+  x := must words: #( "-C", here, "PATH=:/bin", "tests", "absolute", here ).
+
+  ;; Another program lies where this one was started. It must not be taken for a helper.
+  x := must words: #( "-C", here, (here append: "/tests"), "swap" ).
+  x := must words: #( "cp", "/usr/bin/true", (here append: "/other") ).
+  x := must words: #( "mv", "-f", (here append: "/other"), (here append: "/tests") ).
+  swapped := here append: "/tests swapped".
+  (((left folder: swapped) count) = 1) ifFalse: [ x := fail text: "the program whose file was replaced is not running" ].
+  x := must words: #( "cp", (here append: "/files-test/ready"), (here append: "/files-test/go") ).
+  ;; Only the program itself has to be gone before the question. What it started may take longer.
+  x := clean folder: swapped.
+  (there path: (here append: "/files-test/refused")) ifFalse: [ x := fail text: "another program was taken for a helper" ].
+  x := clean folder: folder.
+
+  ;; Somebody who may choose the argument and the input, but not the name, does not get a helper: the program runs as always, and says 9 because it does not
+  ;; know the argument. Under the name that only AsyncIO.Files gives, the same input is a job.
+  given := work append: "/given".
+  x := must words: #( "mkdir", given ). x := must words: #( "-C", given, files, "job" ).
+  asked := "\"$1\" --oberon-async-io-file-helper < files-test/job > said; test $? = $2".
+  x := must words: #( "-C", given, "sh", "-c", asked, "sh", files, "9" ).
+  (there path: (given append: "/files-test/stolen")) ifTrue: [ x := fail text: "the argument alone makes a helper" ].
+  x := must words: #( "-C", given, "sh", "-c", asked, "sh", (folder append: "/.//./files"), "0" ).
+  (there path: (given append: "/files-test/stolen")) ifFalse: [ x := fail text: "a helper with its own name did not do its job" ].
+
+  ;; OpenWith takes the program itself: renamed, in a folder with a space in its name, or through a link. It refuses what only starts it: the program would run
+  ;; as if the user had started it, open helpers, and so start itself again. Also if a script holds the argument of a helper, and if the file is another program.
+  odd := work append: "/an odd place". call := ("\"" append: files) append: "\"". script := "printf \"%s\\n\" \"$2\" > \"$1\"; chmod 755 \"$1\"".
+  x := must words: #( "mkdir", odd ). x := must words: #( "cp", files, (odd append: "/its new name") ). x := must words: #( "ln", "-s", files, (odd append: "/a link") ).
+  #( "/its new name", "/a link" ) forEach: [ :name | x := must words: #( "-C", work, files, "with", (odd append: name) ). ].
+  x := must words: #( "cp", "/usr/bin/true", (odd append: "/true") ).
+  x := must words: #( "sh", "-c", script, "sh", (odd append: "/exec"), (("#!/bin/sh\nexec " append: call) append: " \"$@\"") ).
+  x := must words: #( "sh", "-c", script, "sh", (odd append: "/call"), (("#!/bin/sh\n" append: call) append: " \"$@\"") ).
+  x := must words: #( "sh", "-c", script, "sh", (odd append: "/named"), (("#!/bin/sh\nexec " append: call) append: " --oberon-async-io-file-helper") ).
+  x := must words: #( "sh", "-c", script, "sh", (odd append: "/none"), (("exec " append: call) append: " --oberon-async-io-file-helper") ).
+  #( "/exec", "/call", "/named", "/none", "/true", "/not there", "" ) forEach: [ :name | x := must words: #( "-C", work, files, "without", (odd append: name) ). ].
+  x := clean folder: folder.
+
+  ;; Permissions.
+  rights := work append: "/rights".
+  x := must words: #( "mkdir", rights, (rights append: "/locked") ).
+  x := must words: #( "touch", (rights append: "/secret") ).
+  x := must words: #( "chmod", "000", (rights append: "/secret") ).
+  x := must words: #( "chmod", "500", (rights append: "/locked") ).
+  (pipe = "no") ifFalse: [ x := must words: #( "mkfifo", (rights append: "/pipe") ) ].
+  x := must words: #( "-C", work, files, "rights" ).
+  x := clean folder: folder.
+
+  ;; After Close, while the program goes on, there is only the program itself: no helper, and none that ended and was not collected.
+  x := must words: #( "-C", work, files, "linger" ).
+  rest := left folder: folder.
+  ((rest count) = 1) ifFalse: [ x := fail text: ("expected only the program after Close: " append: (rest join: "\n")) ].
+  pid := (((rest at: 0) splitOn: " ") at: 0).
+  ((must words: #( "ps", "-axo", "ppid=" )) lines) forEach: [ :l |
+    ((l trimmed) = pid) ifTrue: [ x := fail text: "a helper ended, and nobody collected it" ]. ].
+  x := must words: #( "cp", (work append: "/files-test/closed"), (work append: "/files-test/go") ).
+  x := clean folder: folder.
+  (there path: (work append: "/files-test/gone")) ifFalse: [ x := fail text: "the program after Close did not end well" ].
+
+  x := must words: #( "chmod", "700", (rights append: "/locked") ).
+  x := must words: #( "rm", "-rf", work ).
+  ret "tests/files: outside passed".
+].
+
+;; Without Serve nothing starts a file helper, also beside workers that nobody serves either.
+export unserved folder: Text -> Text [
+  lost := folder append: "/lost".
+  x := must words: #( "mkdir", lost ).
+  x := must words: #( "-C", lost, (folder append: "/forgotten") ).
+  x := clean folder: folder.
+  (there path: (lost append: "/refused")) ifFalse: [ x := fail text: "Open did not say NotServed" ].
+  #( "/opened", "/helpers", "/many" ) forEach: [ :name |
+    (there path: (lost append: name)) ifTrue: [ x := fail text: ("without Serve, there is " append: name) ]. ].
+
+  x := must words: #( "rm", "-r", lost ).
+  ret "tests/files: unserved passed".
+].

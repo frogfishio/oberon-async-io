@@ -1,0 +1,68 @@
+(* The pieces of README.md that no example has, as one program. statuses.sh compares them with README.md line by line. It reads notes.txt in the current folder. *)
+MODULE Main;
+IMPORT Async, AsyncIO, Files := AsyncIO.Files, Text, Bytes, Managed := Bytes.Managed, Console := IO.Console;
+
+CONST Load = 1; Loaded = 2; Nap = 3; Over = 4;
+
+VAR
+  tasks: Async.Runtime; poller: AsyncIO.Poller; files: Files.Helpers;
+  data: BYTES; line: STRING; block: ARRAY 100 OF BYTE; all: Bytes.Range; at, first: INTEGER;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Say;
+
+PROCEDURE Convert(result: Files.Result);
+BEGIN
+  data := BYTES("buy milk\n"::bytes);
+  data := Text.Encode(line);
+  ASSERT(Managed.Freeze(block, 10, data) = Managed.Ok);
+  data := data + Text.Encode("and bread\n");
+  IF Text.Decode(result.data, line, at) # 0 THEN Say("no UTF-8 at byte " + Text.FromInt(at)) END;
+  IF LEN(result.data) > 0 THEN first := result.data[0] END;
+  all.start := 0; all.count := LEN(result.data);
+  IF all.count <= LEN(block) THEN ASSERT(Managed.CopyFrom(result.data, all, block, 0)) END;
+  Say(line); Say(Text.FromInt(LEN(data)) + " " + Text.FromInt(first) + " " + Text.FromInt(block[2]))
+END Convert;
+
+PROCEDURE Do(step: Async.Step);
+VAR result: Files.Result;
+BEGIN
+  CASE step.context OF
+    Load: ASSERT(Files.ReadAll(files, tasks, step, "notes.txt", 1000000, AsyncIO.Later(5000), Loaded) = Async.Ok)
+  | Loaded:
+    IF step.outcome = Async.Succeeded THEN ASSERT(Files.Take(files, step, result) = Async.Ok)
+    ELSE Say(Files.Explain(step))
+    END;
+    Convert(result); ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+  | Nap: ASSERT(AsyncIO.Sleep(poller, tasks, step, 100, Over) = Async.Ok)
+  | Over: Say("over"); ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+  END
+END Do;
+
+PROCEDURE main(): INTEGER;
+VAR step: Async.Step; key: AsyncIO.Key; task, status, tries, own: INTEGER;
+BEGIN
+  IF ~Files.Serve() THEN
+    ASSERT(Async.Open(tasks, 8) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+    ASSERT(Files.Open(files, poller, tasks, 2) = Async.Ok);
+    ASSERT(Async.Spawn(tasks, Load, task) = Async.Ok);
+    REPEAT
+      status := Files.Next(files, poller, tasks, AsyncIO.Forever, step);
+      IF status = Async.Ok THEN Do(step) END
+    UNTIL status # Async.Ok;
+    ASSERT(status = Async.Empty);
+    ASSERT(Files.Close(files, poller, tasks, 10000) = Async.Ok);
+    ASSERT(Async.Spawn(tasks, Nap, task) = Async.Ok);
+    REPEAT
+      status := AsyncIO.Next(poller, tasks, AsyncIO.Forever, step);
+      IF status = Async.Ok THEN tries := 0; Do(step) ELSE INC(tries) END
+    UNTIL (status # Async.Ok) & (status # AsyncIO.Broken) OR (tries = 5);
+    IF status # Async.Empty THEN Say(AsyncIO.Describe(status)) END;
+    ASSERT(AsyncIO.Reserve(poller, tasks, key) = Async.Ok);
+    status := AsyncIO.NextReserved(poller, tasks, key, AsyncIO.Forever, own, step);
+    ASSERT(status = AsyncIO.Idle); ASSERT(AsyncIO.Release(poller, tasks, key) = Async.Ok); ASSERT(AsyncIO.Close(poller, tasks) = Async.Ok)
+  END
+RETURN 0
+END main;
+END Main.

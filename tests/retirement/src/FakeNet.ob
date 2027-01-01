@@ -1,0 +1,35 @@
+(* What AsyncIO asks Host.Net about a handle, over Fake: which kind it is. The streams of Cases are streams that stand, the two after them listen. One stream can
+   be a socket for messages, see FakeUDP, and one a connection that Connect has begun: Host.Net says of that only that it is no stream yet. *)
+MODULE FakeNet;
+IMPORT Fake, FakeUDP;
+VAR begun: INTEGER;   (* the number of that connection and 1 *)
+
+PROCEDURE Begun*(resource: INTEGER); BEGIN begun := resource + 1 END Begun;
+
+PROCEDURE Kind(VAR handle: Fake.Handle; most: INTEGER): INTEGER;
+VAR status, number: INTEGER;
+BEGIN
+  number := handle.id MOD Fake.Most;
+  IF ~Fake.Alive(handle) THEN status := 5 ELSIF (number >= most) OR (number + 1 = begun) OR FakeUDP.Is(handle) THEN status := 8 END
+RETURN status
+END Kind;
+
+PROCEDURE WriteSome*(VAR handle: Fake.Handle; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+BEGIN ASSERT(count = 0); n := 0
+RETURN Kind(handle, Fake.Streams)
+END WriteSome;
+
+PROCEDURE Port*(VAR handle: Fake.Handle; VAR port: INTEGER): INTEGER;
+BEGIN port := 1
+RETURN Kind(handle, Fake.Streams + 2)
+END Port;
+(* The library never calls this, because it takes the answer away. *)
+PROCEDURE Finish*(VAR handle: Fake.Handle): INTEGER;
+VAR status, number: INTEGER;
+BEGIN
+  number := handle.id MOD Fake.Most;
+  IF ~Fake.Alive(handle) THEN status := 5 ELSIF number + 1 # begun THEN status := 8
+  ELSIF ~Fake.ready[number, 0] & ~Fake.ready[number, 1] THEN status := 3 ELSE begun := 0 END
+RETURN status
+END Finish;
+END FakeNet.

@@ -1,0 +1,42 @@
+(* One program with helpers for files and with a pool of @oberon/workers. Neither takes the processes of the other for its own. *)
+MODULE Main;
+IMPORT Async, AsyncIO, Files := AsyncIO.Files, IO, F := IO.Files, Workers, Text;
+
+CONST Name = "files-workers-test";   (* in the current folder *)
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; files: Files.Helpers;
+
+(* Only a worker of the pool gets here. *)
+PROCEDURE Work(job: BYTES; VAR answer: BYTES): INTEGER;
+BEGIN ASSERT(Workers.IsWorker() & ~Files.IsHelper()); answer := job + job
+RETURN 0
+END Work;
+
+PROCEDURE Both;
+VAR pool: Workers.Pool; got: Workers.Result; step: Async.Step; result: Files.Result; task, job, i: INTEGER;
+BEGIN
+  ASSERT(Async.Open(tasks, 5) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  ASSERT(Files.Open(files, poller, tasks, 2) = Async.Ok); ASSERT(Workers.Open(pool, 2) = Workers.Ok);
+  ASSERT(Async.Spawn(tasks, 0, task) = Async.Ok); ASSERT(Files.Next(files, poller, tasks, 20000, step) = Async.Ok);
+  FOR i := 1 TO 5 DO
+    ASSERT(Files.Append(files, tasks, step, Name, Text.Encode(Text.FromInt(i)), Files.Quick, AsyncIO.Later(20000), i) = Async.Ok);
+    ASSERT(Workers.Submit(pool, Text.Encode(Text.FromInt(i)), job) = Workers.Ok);
+    ASSERT(Files.Next(files, poller, tasks, 20000, step) = Async.Ok); ASSERT((step.outcome = Async.Succeeded) & (step.value = 1));
+    ASSERT(Workers.Next(pool, got) = Workers.Ok); ASSERT((got.status = Workers.Ok) & (got.answer = Text.Encode(Text.FromInt(11 * i))))
+  END;
+  ASSERT(Files.ReadAll(files, tasks, step, Name, 100, AsyncIO.Later(20000), 9) = Async.Ok);
+  ASSERT(Files.Next(files, poller, tasks, 20000, step) = Async.Ok); ASSERT(Files.Take(files, step, result) = Async.Ok);
+  ASSERT(result.data = BYTES("12345"::bytes));
+  ASSERT(Files.Close(files, poller, tasks, 20000) = Async.Ok);
+  ASSERT(Workers.Submit(pool, BYTES("x"::bytes), job) = Workers.Ok); ASSERT(Workers.Next(pool, got) = Workers.Ok);   (* The pool is as it was. *)
+  ASSERT(got.answer = BYTES("xx"::bytes)); ASSERT(Workers.Close(pool) = Workers.Ok)
+END Both;
+
+
+PROCEDURE main(): INTEGER;
+VAR why: INTEGER;
+BEGIN
+  IF ~Files.Serve() & ~Workers.Serve(Work) THEN why := F.Remove(Name, why); Both; ASSERT(F.Remove(Name, why) = IO.Ok) END
+RETURN 0
+END main;
+END Main.

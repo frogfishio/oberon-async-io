@@ -1,0 +1,306 @@
+(* Files are read and written byte for byte, and every failure is the one that IO.Files reports. *)
+MODULE Plain;
+IMPORT Async, AsyncIO, Files := AsyncIO.Files, IO, F := IO.Files, D := IO.Directories, Kit, Children := Process.Children, Text,
+       Bytes, Frames := AsyncIO.Files.Frames, Helper := AsyncIO.Files.Helper, Managed := Bytes.Managed;
+
+CONST Name = "data";
+
+PROCEDURE Size(count: INTEGER);
+VAR t: Async.Step; data: BYTES; r: Files.Result; at: INTEGER;
+BEGIN
+  data := Kit.Pattern(count, count); Kit.Start(t);
+  ASSERT(Files.Replace(Kit.it.files, Kit.it.tasks, t, Kit.At(Name), data, ODD(count), Kit.Later(), 1) = Async.Ok); Kit.Expect(t, 1, Async.Succeeded, count);
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT((r.status = IO.Ok) & (r.report.publication = F.Published) & (LEN(r.data) = 0));
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Empty); ASSERT(Kit.Holds(Name, data));   (* what was written *)
+  ASSERT(Files.ReadAll(Kit.it.files, Kit.it.tasks, t, Kit.At(Name), count, Kit.Later(), 2) = Async.Ok); Kit.Expect(t, 2, Async.Succeeded, count);
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.data = data); ASSERT(r.bytes = count);   (* what was read *)
+  IF count > 0 THEN
+    ASSERT(Files.ReadAll(Kit.it.files, Kit.it.tasks, t, Kit.At(Name), count - 1, Kit.Later(), 2) = Async.Ok); Kit.Expect(t, 2, Async.Failed, F.TooLarge);
+    ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT((LEN(r.data) = 0) & (r.bytes = 0))
+  END;
+  at := 0;   (* in parts, up to one that is empty *)
+  REPEAT
+    ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, Kit.At(Name), at, Files.MaxPart, Kit.Later(), 3) = Async.Ok);
+    IF count - at < Files.MaxPart THEN Kit.Expect(t, 3, Async.Succeeded, count - at) ELSE Kit.Expect(t, 3, Async.Succeeded, Files.MaxPart) END;
+    ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.data = Kit.Part(data, at, LEN(r.data))); INC(at, LEN(r.data))
+  UNTIL LEN(r.data) = 0;
+  ASSERT(at = count); Kit.End(t)
+END Size;
+
+PROCEDURE Sizes;
+VAR i, head: INTEGER;
+BEGIN
+  FOR i := 0 TO 2 DO Size(i) END;
+  FOR i := -1 TO 1 DO Size(8192 + i); Size(65536 + i); Size(131072 + i); Size(196608 + i) END;
+  head := 40 + LEN(Name); FOR i := -1 TO 1 DO Size(65536 - head + i); Size(131072 - head + i) END;   (* where the blocks of a job end *)
+  Size(250000)
+END Sizes;
+
+PROCEDURE Parts;
+VAR t: Async.Step; data: BYTES; r: Files.Result; i: INTEGER;
+BEGIN
+  data := Kit.Pattern(100000, 1); Kit.Start(t);
+  ASSERT(Files.Replace(Kit.it.files, Kit.it.tasks, t, Kit.At(Name), data, Files.Quick, Kit.Later(), 1) = Async.Ok); Kit.Expect(t, 1, Async.Succeeded, 100000);
+  FOR i := 0 TO 3 DO
+    ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, Kit.At(Name), 65535 + i, i, Kit.Later(), 1) = Async.Ok); Kit.Expect(t, 1, Async.Succeeded, i);
+    ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.data = Kit.Part(data, 65535 + i, i))
+  END;
+  ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, Kit.At(Name), 5000000000, 5, Kit.Later(), 1) = Async.Ok); Kit.Expect(t, 1, Async.Succeeded, 0);
+  Kit.End(t)
+END Parts;
+
+PROCEDURE Appends;
+VAR t: Async.Step; data, piece: BYTES; r: Files.Result; i, size: INTEGER;
+BEGIN
+  Kit.Start(t);
+  FOR i := 0 TO 7 DO
+    CASE i OF 0: size := 0 | 1: size := 1 | 2: size := 0 | 3: size := 65536 | 4: size := 65535 | 5: size := 65536 - 46 | 6: size := 65536 - 45 | 7: size := 8193 END;
+    piece := Kit.Pattern(size, i); data := data + piece;
+    ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, t, Kit.At("append"), piece, ODD(i), Kit.Later(), i) = Async.Ok); Kit.Expect(t, i, Async.Succeeded, size);
+    ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT((r.status = IO.Ok) & (r.report.publication = F.NotApplicable));
+    ASSERT(Kit.Holds("append", data))   (* what was appended *)
+  END;
+  Kit.End(t)
+END Appends;
+
+PROCEDURE Same(a, b: F.Report): BOOLEAN;
+RETURN (a.stage = b.stage) & (a.reason = b.reason) & (a.closeReason = b.closeReason) & (a.cleanupReason = b.cleanupReason)
+  & (a.publication = b.publication) & (a.errorAt = b.errorAt)
+END Same;
+
+(* What IO.Files says to this path, and what a helper says. *)
+PROCEDURE Alike(path: STRING; limit: INTEGER);
+VAR t: Async.Step; data: BYTES; report: F.Report; r: Files.Result; status: INTEGER;
+BEGIN
+  Kit.Start(t);
+  status := F.ReadAll(path, limit, data, report); ASSERT(status # IO.Ok);
+  ASSERT(Files.ReadAll(Kit.it.files, Kit.it.tasks, t, path, limit, Kit.Later(), 1) = Async.Ok); Kit.Expect(t, 1, Async.Failed, report.reason);
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.status = status); ASSERT(Same(r.report, report));   (* read *)
+  IF limit >= 100 THEN
+    status := F.Replace(path, data, report); ASSERT(status # IO.Ok);
+    ASSERT(Files.Replace(Kit.it.files, Kit.it.tasks, t, path, data, Files.Quick, Kit.Later(), 2) = Async.Ok); Kit.Expect(t, 2, Async.Failed, report.reason);
+    ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.status = status); ASSERT(Same(r.report, report))   (* replace *)
+  END;
+  Kit.End(t)
+END Alike;
+
+PROCEDURE Fails(kind: INTEGER; path: STRING; reason: INTEGER);
+VAR t: Async.Step; status: INTEGER; r: Files.Result;
+BEGIN
+  Kit.Start(t);
+  IF kind = 0 THEN status := Files.Read(Kit.it.files, Kit.it.tasks, t, path, 0, 10, Kit.Later(), 1)
+  ELSIF kind = 1 THEN status := Files.Append(Kit.it.files, Kit.it.tasks, t, path, BYTES("x"::bytes), Files.Quick, Kit.Later(), 1)
+  ELSE status := Files.Read(Kit.it.files, Kit.it.tasks, t, path, -1, 10, Kit.Later(), 1)
+  END;
+  ASSERT(status = Async.Ok); Kit.Expect(t, 1, Async.Failed, reason); ASSERT(Files.Explain(t) # "the system reported a failure");
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.status = IO.Failed); Kit.End(t)
+END Fails;
+
+PROCEDURE Failures;
+VAR s: STRING; i, why: INTEGER;
+BEGIN
+  ASSERT(D.Create(Kit.At("dir"), why) = IO.Ok); Kit.Write("five", BYTES("12345"::bytes));
+  Alike(Kit.At("five"), 4); Alike(Kit.At("five"), 0); Alike(Kit.At("five"), -1); Alike(Kit.At("nothing"), -1); Alike(Kit.At("nowhere/x"), 100);
+  Alike("", 100); Alike(Kit.At("five\0"), 100); Alike(Kit.At("fi\0ve"), 100); Alike(Kit.At("nowhere/"), 100); Alike(Kit.At("five/x"), 100);
+  s := "x"; FOR i := 1 TO 8 DO s := s + s END; Alike(Kit.At(s), 100);   (* a name that is too long *)
+  s := "a/"; FOR i := 1 TO 11 DO s := s + s END; ASSERT(LEN(s) = 4096); Alike(s + "b", 100); Alike(s + s, 100);
+  FOR i := 0 TO 2 DO Fails(i, "", F.InvalidPath); Fails(i, "a\0b", F.InvalidPath); Fails(i, s + "b", F.InvalidPath) END;
+  Fails(0, Kit.At("nothing"), F.Missing); Fails(1, Kit.At("nowhere/x"), F.Missing); Fails(2, Kit.At("five"), F.InvalidLimit);
+  Fails(0, Kit.At("dir"), F.IsDirectory); Fails(1, Kit.At("dir"), F.IsDirectory); Alike(Kit.At("dir"), 99);
+  ASSERT(Kit.Holds("five", BYTES("12345"::bytes))); Kit.Only(" dir five data append ")   (* nothing else is left *)
+END Failures;
+
+(* Files without a permission, and a pipe with a name. A program in Oberon cannot make them, so run.capt does, in the folder `rights`. *)
+(* run.capt makes these files. With Oberon 1.2.0 there is no pipe among them. *)
+PROCEDURE Rights*;
+VAR pipe: BOOLEAN; why: INTEGER;
+BEGIN
+  Kit.Open(2);
+  Fails(0, "rights/secret", F.Denied); Fails(1, "rights/secret", F.Denied); Fails(1, "rights/locked/new", F.Denied);
+  ASSERT(D.CheckExists("rights/pipe", pipe, why) = IO.Ok); IF pipe THEN Fails(0, "rights/pipe", F.Unsupported); Alike("rights/pipe", 99) END;
+  Alike("rights/secret", 99); Alike("rights/locked/new", 100); Kit.Close; Kit.Only(" ")
+END Rights;
+
+(* Names with any character, and a path that is not the shortest. *)
+PROCEDURE Try(VAR t: Async.Step; path, seen: STRING);
+BEGIN
+  ASSERT(Files.Replace(Kit.it.files, Kit.it.tasks, t, path, Text.Encode(path), Files.Quick, Kit.Later(), 1) = Async.Ok);
+  Kit.Expect(t, 1, Async.Succeeded, LEN(Text.Encode(path))); ASSERT(Kit.Holds(seen, Text.Encode(path)))
+END Try;
+
+PROCEDURE Names;
+VAR t: Async.Step; name: STRING;
+BEGIN
+  Kit.Start(t); Try(t, Kit.At("dir/name"), "dir/name"); Try(t, "./" + Kit.At("dir/../dir/other"), "dir/other");
+  name := "r\u{F8}d gr\u{F8}d \u{65E5}\u{672C}\u{1F980}"; Try(t, Kit.At(name), name); name := "-n $(x) 'y' \"\n*"; Try(t, Kit.At(name), name); Kit.End(t)
+END Names;
+
+(* A path from the root names the same file. run.capt says which folder this is. *)
+PROCEDURE Absolute*(folder: STRING);
+VAR t: Async.Step;
+BEGIN Kit.Open(1); Kit.Start(t); Try(t, folder + "/" + Kit.At("absolute"), "absolute"); Kit.End(t); Kit.Close
+END Absolute;
+
+(* A file of many blocks. That it takes no copy of the whole for each block shows only in the time, so no test here sees it. *)
+PROCEDURE Large;
+VAR t: Async.Step; data: BYTES; r: Files.Result; i: INTEGER;
+BEGIN
+  data := Kit.Pattern(262144, 3); FOR i := 1 TO 6 DO data := data + data + BYTES("+"::bytes) END;   (* so that no block is like another *)
+  Kit.Start(t);
+  ASSERT(Files.Replace(Kit.it.files, Kit.it.tasks, t, Kit.At(Name), data, Files.Quick, Kit.Later(), 1) = Async.Ok); Kit.Expect(t, 1, Async.Succeeded, LEN(data));
+  ASSERT(Files.ReadAll(Kit.it.files, Kit.it.tasks, t, Kit.At(Name), LEN(data), Kit.Later(), 2) = Async.Ok); Kit.Expect(t, 2, Async.Succeeded, LEN(data));
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(r.data = data); Kit.End(t)   (* large *)
+END Large;
+
+(* What cannot be right is refused, and the task still runs. *)
+PROCEDURE Refused;
+VAR t, u: Async.Step; r: Files.Result; none, other: Files.Helpers; data: BYTES;
+BEGIN
+  Kit.Start(t); r.bytes := 77; data := Kit.Pattern(65537, 0);
+  ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, "x", 0, -1, AsyncIO.Never, 1) = Async.Invalid);
+  ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, "x", 0, 65537, AsyncIO.Never, 1) = Async.Invalid);
+  ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, "x", 0, 1, 1000, 1) = Async.Invalid);   (* milliseconds instead of a time *)
+  ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, t, "x", data, Files.Quick, AsyncIO.Never, 1) = Async.Invalid);
+  ASSERT(Files.Read(none, Kit.it.tasks, t, "x", 0, 1, AsyncIO.Never, 1) = Async.Invalid);
+  u := t; INC(u.id); ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, u, "x", 0, 1, AsyncIO.Never, 1) = Async.Invalid);
+  ASSERT(Files.Take(Kit.it.files, t, r) = Async.Empty); ASSERT(Files.Take(none, t, r) = Async.Invalid); ASSERT(r.bytes = 77);
+  ASSERT(Files.Stop(Kit.it.files, Kit.it.tasks, t.id) = Async.Invalid); ASSERT(Async.IsRunning(Kit.it.tasks, t));
+  ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, 0, u) = Async.Forgotten); ASSERT(u.id = t.id);
+  ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, -2, u) = Async.Invalid);
+  ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, AsyncIO.Later(1), u) = Async.Invalid); ASSERT(Files.Next(none, Kit.it.poller, Kit.it.tasks, 0, u) = Async.Invalid);
+  ASSERT(Files.Open(Kit.it.files, Kit.it.poller, Kit.it.tasks, 1) = Async.Invalid); ASSERT(Files.Open(other, Kit.it.poller, Kit.it.tasks, 0) = Async.Invalid);
+  ASSERT(Files.Open(other, Kit.it.poller, Kit.it.tasks, 17) = Async.Invalid); ASSERT(Files.Close(other, Kit.it.poller, Kit.it.tasks, 0) = Async.Invalid);
+  ASSERT(Files.Close(Kit.it.files, Kit.it.poller, Kit.it.tasks, -2) = Async.Invalid);
+  ASSERT(Files.Open(other, Kit.it.poller, Kit.it.tasks, 1) = Async.Invalid);   (* the runtime has helpers *)
+  ASSERT(Async.Active(Kit.it.tasks) = 3);   (* two helpers and t *)
+  Kit.End(t);
+  ASSERT(Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, AsyncIO.Forever, u) = Async.Empty)   (* nothing will ever happen *)
+END Refused;
+
+(* The words for a failure fit a job that reads as well as one that writes. *)
+PROCEDURE Words;
+VAR step: Async.Step;
+
+  PROCEDURE Say(outcome, value: INTEGER; words: STRING);
+  BEGIN step.outcome := outcome; step.value := value; ASSERT(Files.Explain(step) = words)
+  END Say;
+BEGIN
+  Say(Async.Failed, AsyncIO.TimedOut, "the time ran out, and the job changed nothing"); Say(Async.Failed, Files.Lost, "the helper ended during the job, which changed nothing");
+  Say(Async.Cancelled, 0, "cancelled"); Say(Async.Cancelled, Files.Uncertain, "nobody knows whether it was written"); Say(Async.Succeeded, 141, "done");
+  ASSERT(Text.Contains(Files.Describe(Files.NotServed), "IF ~Files.Serve() THEN ... END")); ASSERT(Text.Contains(Files.Describe(AsyncIO.Reserved), "such as Files.Next"));
+  ASSERT(Text.Contains(Files.Describe(AsyncIO.Broken), "the wrong end of a pipe"))
+END Words;
+
+(* A helper cannot be started, or there is no room for it. Nothing is left of it, and the poller works as before. *)
+PROCEDURE Nowhere;
+VAR other: Kit.Loop; task: INTEGER; ended: Async.Result; step: Async.Step;
+BEGIN
+  Kit.Ready; NEW(other);
+  ASSERT(Files.OpenWith(Kit.it.files, Kit.it.poller, Kit.it.tasks, 2, "/no/such/program") = Files.CannotStart);
+  ASSERT(AsyncIO.Next(Kit.it.poller, Kit.it.tasks, 0, step) = Async.Empty);
+  ASSERT(Files.OpenWith(Kit.it.files, Kit.it.poller, Kit.it.tasks, 2, "") = Files.CannotStart);
+  ASSERT(Files.Open(Kit.it.files, other.poller, other.tasks, 1) = Async.Invalid); ASSERT(Async.Open(other.tasks, 3) = Async.Ok);
+  ASSERT(Files.Open(Kit.it.files, other.poller, other.tasks, 1) = Async.Invalid);   (* The poller is not open. *)
+  ASSERT(Files.Open(Kit.it.files, Kit.it.poller, other.tasks, 1) = Async.Invalid);   (* It belongs to another runtime. *)
+  ASSERT(AsyncIO.Open(other.poller) = Async.Ok); ASSERT(Async.Spawn(other.tasks, 1, task) = Async.Ok);
+  ASSERT(Files.Open(Kit.it.files, other.poller, other.tasks, 3) = Async.Full); ASSERT(Async.Active(other.tasks) = 1);
+  ASSERT(AsyncIO.Close(other.poller, other.tasks) = Async.Ok);
+  ASSERT(Async.Cancel(other.tasks, task) = Async.Ok); ASSERT(Async.Take(other.tasks, task, ended) = Async.Ok); FREE(other); Kit.Shut
+END Nowhere;
+
+(* AsyncIO.Next out of habit, or another poller: refused, and no task notices. *)
+PROCEDURE Habit;
+VAR t, step: Async.Step; other: Kit.Loop; second: Files.Helpers; key: AsyncIO.Key;
+BEGIN
+  Kit.Open(1); Kit.Start(t); NEW(other); ASSERT(AsyncIO.Open(other.poller) = Async.Ok); step.id := -5;
+  ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, t, Kit.At("habit"), BYTES("a"::bytes), Files.Quick, Kit.Later(), 1) = Async.Ok);
+  ASSERT(AsyncIO.Next(Kit.it.poller, Kit.it.tasks, AsyncIO.Forever, step) = AsyncIO.Reserved); ASSERT(step.id = -5);
+  ASSERT(AsyncIO.Close(Kit.it.poller, Kit.it.tasks) = AsyncIO.Reserved);
+  ASSERT(Files.Open(second, other.poller, Kit.it.tasks, 1) = Async.Invalid);   (* One runtime has one poller, and so one set of helpers. *)
+  ASSERT(Files.Next(Kit.it.files, other.poller, Kit.it.tasks, 0, step) = Async.Invalid); ASSERT(Files.Close(Kit.it.files, other.poller, Kit.it.tasks, 0) = Async.Invalid);
+  ASSERT(AsyncIO.Reserve(Kit.it.poller, Kit.it.tasks, key) = Async.Invalid); ASSERT(AsyncIO.Release(Kit.it.poller, Kit.it.tasks, key) = Async.Invalid);
+  ASSERT(AsyncIO.NextReserved(Kit.it.poller, Kit.it.tasks, key, 0, 0, step) = Async.Invalid); ASSERT(step.id = -5);
+  Kit.Expect(t, 1, Async.Succeeded, 1); Kit.Park(t); ASSERT(Async.Resume(Kit.it.tasks, t.id, Async.Succeeded, 0) = Async.Ok);
+  ASSERT(Files.Close(Kit.it.files, Kit.it.poller, Kit.it.tasks, Kit.Patience) = Async.Ok);
+  ASSERT(AsyncIO.Next(Kit.it.poller, Kit.it.tasks, 0, step) = Async.Ok); ASSERT(step.id = t.id); Kit.End(step);   (* now it works again *)
+  ASSERT(AsyncIO.Close(other.poller, other.tasks) = Async.Ok); FREE(other); Kit.Shut
+END Habit;
+
+(* What `main` does here if it forgets Serve. Each start leaves a byte, and too many end at once. *)
+PROCEDURE Forgetful*;
+VAR step: Async.Step;
+BEGIN
+  Kit.Mark("starts"); ASSERT(Kit.Size("starts") <= 5); Kit.Ready;
+  ASSERT(Files.Open(Kit.it.files, Kit.it.poller, Kit.it.tasks, 2) = Files.NotServed);
+  ASSERT(Files.OpenWith(Kit.it.files, Kit.it.poller, Kit.it.tasks, 2, Kit.Program()) = Files.NotServed);
+  ASSERT(Async.Active(Kit.it.tasks) = 0); ASSERT(AsyncIO.Next(Kit.it.poller, Kit.it.tasks, 0, step) = Async.Empty); Kit.Shut
+END Forgetful;
+
+(* For run.capt, which puts another program into the place of this one while it runs. That is never started as a helper. *)
+PROCEDURE Swapped*;
+BEGIN
+  Kit.Mark("ready"); Kit.Until("go", 1); Kit.Ready;
+  ASSERT(Files.Open(Kit.it.files, Kit.it.poller, Kit.it.tasks, 1) = Files.CannotStart);
+  ASSERT(Files.OpenWith(Kit.it.files, Kit.it.poller, Kit.it.tasks, 1, Kit.Program()) = Files.CannotStart);   (* although the system would start it *)
+  Kit.Shut; Kit.Mark("refused")
+END Swapped;
+
+PROCEDURE Forgotten;
+VAR child: Children.Child; args: ARRAY 1 OF STRING; outcome: Children.Outcome;
+BEGIN
+  args[0] := "forgetful"; ASSERT(Children.Start(child, Kit.Program(), args, 1) = Children.Ok); ASSERT(Children.Wait(child, Kit.Patience, outcome) = Children.Ok);
+  ASSERT(Children.Succeeded(outcome)); ASSERT(Kit.Size("starts") = 1); Kit.Remove("starts")   (* No other process started. *)
+END Forgotten;
+
+(* OpenWith and this file, from run.capt. It works, or it is refused, and then nothing was started. *)
+PROCEDURE With*(program: STRING; works: BOOLEAN);
+VAR t, step: Async.Step;
+BEGIN
+  Kit.Ready;
+  IF works THEN
+    ASSERT(Files.OpenWith(Kit.it.files, Kit.it.poller, Kit.it.tasks, 1, program) = Async.Ok); Kit.Start(t);
+    ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, t, Kit.At("with"), BYTES("a"::bytes), Files.Quick, Kit.Later(), 1) = Async.Ok); Kit.Expect(t, 1, Async.Succeeded, 1);
+    Kit.End(t); Kit.Close; ASSERT(Kit.Size("with") = 1)
+  ELSE
+    ASSERT(Files.OpenWith(Kit.it.files, Kit.it.poller, Kit.it.tasks, 1, program) = Files.CannotStart); ASSERT(AsyncIO.Next(Kit.it.poller, Kit.it.tasks, 0, step) = Async.Empty);
+    Kit.Shut; Kit.Pause(200)
+  END;
+  ASSERT(~Kit.Exists("again"))
+END With;
+
+(* This process has the argument of a helper, but not the name of one. It is the program itself, and starts no helpers, or it could start itself for ever. *)
+PROCEDURE Marked*;
+BEGIN
+  Kit.Mark("again"); Kit.Ready; ASSERT(~Files.IsHelper()); ASSERT(Files.Open(Kit.it.files, Kit.it.poller, Kit.it.tasks, 1) = Files.InHelper);
+  ASSERT(Files.OpenWith(Kit.it.files, Kit.it.poller, Kit.it.tasks, 1, Kit.Program()) = Files.InHelper); Kit.Shut
+END Marked;
+
+(* The name of a helper leads to the same file. *)
+PROCEDURE Named;
+BEGIN
+  ASSERT(Helper.Called("program") = "././/./program"); ASSERT(Helper.Called("/program") = "/.//./program"); ASSERT(Helper.Called("a/b/program") = "a/b/.//./program");
+  ASSERT(~Helper.IsHelper())
+END Named;
+
+(* The marker is found wherever it lies in the file, also across the end of a block. *)
+PROCEDURE Edges;
+VAR mark: BYTES; at: INTEGER;
+BEGIN
+  mark := Text.Encode(Helper.Marker);
+  FOR at := Frames.Block - LEN(mark) - 1 TO Frames.Block + 1 DO Kit.Write("edge", Kit.Pattern(at, 5) + mark + BYTES("end"::bytes)); ASSERT(Helper.Holds(Kit.At("edge"), FALSE)) END;
+  Kit.Write("edge", Kit.Pattern(2 * Frames.Block - 3, 5) + mark); ASSERT(Helper.Holds(Kit.At("edge"), FALSE));
+  Kit.Write("edge", Kit.Pattern(Frames.Block - 3, 5) + BYTES("--oberon-async-io-file-helpe"::bytes)); ASSERT(~Helper.Holds(Kit.At("edge"), FALSE)); Kit.Remove("edge")
+END Edges;
+
+(* For run.capt, which gives this to the program as its input, with the argument of a helper: a true job, to write a file. *)
+PROCEDURE Job*;
+VAR header: Frames.Header; path: BYTES; all: BYTES; i: INTEGER;
+BEGIN
+  Kit.Enter; path := Text.Encode(Kit.At("stolen")); Frames.Put(header, Frames.Append, 1, 0, 3, LEN(path));
+  ASSERT(Managed.Freeze(header, Frames.Size, all) = Managed.Ok); Kit.Write("job", all + path + BYTES("abc"::bytes))
+END Job;
+
+PROCEDURE All*;
+BEGIN Words; Named; Edges; Forgotten; Nowhere; Habit; Kit.Remove("habit"); Kit.Open(2); Refused; Sizes; Parts; Appends; Failures; Names; Large; Kit.Close
+END All;
+END Plain.

@@ -1,0 +1,155 @@
+(* What AsyncIO and AsyncIO.Files use of Host.Workers. A helper here is no process: once it has all of a job, the true code of a helper does it at once, with
+   FakeConsole and FakeFiles, and what that says goes into the pipe. `role` makes a helper behave in another way. *)
+MODULE FakeWorkers;
+IMPORT Fake, FakeConsole, Frames := AsyncIO.Files.Frames, Helper := AsyncIO.Files.Helper;
+CONST
+  Status* = 7;   (* what each child ends with *)
+  First = 40; Crew = 8; Room = 400000;   (* the resources in Fake are First + 3 * number, for its output, its input and itself *)
+  (* It does what it should; never says hello; takes all, and never answers; does the job, but the answer comes only with Go; says nonsense; ends without an
+     answer; closes its output without an answer, and goes on; ends as soon as it is started; says only the first
+     part of its hello; answers before it was asked. The rest answer at once, but not to this job; with more bytes than
+     it wanted; that it said more bytes than it did; twice. *)
+  Good* = 0; Silent* = 1; Mute* = 2; Held* = 3; Noisy* = 4; Dies* = 5; Shuts* = 6; Quits* = 7; Slow* = 8; Odd* = 9; Stranger* = 10; Much* = 11; Few* = 12; Twice* = 13;
+  Program* = Helper.Marker;   (* FakeFiles gives each file its own name as content, so this is a program with a helper in it *)
+TYPE Handle* = Fake.Handle;
+VAR
+  role*, room*: INTEGER;   (* room: how many bytes a pipe takes before it is full; 0: all *)
+  early: INTEGER;          (* so often the status of a helper that has ended is not there yet *)
+  stays*: BOOLEAN;         (* The end of its input does not end a helper. *)
+  spawns*, kills*, killed*: INTEGER;   (* how many; and when the last one was killed *)
+  crew: ARRAY Crew OF RECORD
+    path: STRING; lives, ended, closed: BOOLEAN; in, out: ARRAY Room OF BYTE; have, said, ready, most: INTEGER   (* `said` of the `ready` bytes in `out` are gone, `most` are there *)
+  END;
+
+PROCEDURE Role*(r: INTEGER); BEGIN role := r END Role;
+PROCEDURE Stays*(is: BOOLEAN); BEGIN stays := is END Stays;
+PROCEDURE Narrow*(bytes: INTEGER); BEGIN room := bytes END Narrow;   (* -1: nothing *)
+
+(* The pipe of helper k to it takes everything again. *)
+PROCEDURE Widen*(k: INTEGER); BEGIN room := 0; Fake.Mark(First + 3 * k + 1, 1, TRUE) END Widen;
+
+(* All that helper k has to say is in the pipe. *)
+PROCEDURE Go*(k: INTEGER); BEGIN crew[k].ready := crew[k].most; IF crew[k].ready > crew[k].said THEN Fake.Mark(First + 3 * k, 0, TRUE) END END Go;
+
+(* The same for the helpers whose last job was for this file. *)
+PROCEDURE Let*(path: STRING);
+VAR k: INTEGER;
+BEGIN FOR k := 0 TO Crew - 1 DO IF crew[k].lives & (crew[k].path = path) THEN Go(k) END END
+END Let;
+
+(* Helper k ends. *)
+PROCEDURE Quit*(k: INTEGER); BEGIN crew[k].ended := TRUE; crew[k].closed := TRUE; Fake.Mark(First + 3 * k, 0, TRUE); Fake.Mark(First + 3 * k + 2, 0, TRUE) END Quit;
+
+(* So often the next one that ends has no status yet. *)
+PROCEDURE Early*(times: INTEGER); BEGIN early := times END Early;
+
+(* It ends by itself after so many milliseconds. *)
+PROCEDURE Ends*(k, milliseconds: INTEGER); BEGIN Fake.Soon(First + 3 * k + 2, 0, milliseconds) END Ends;
+
+PROCEDURE Spawn*(VAR child, reader, writer: Handle; program, argument: STRING): INTEGER;
+VAR k, i: INTEGER; hello: Frames.Header;
+BEGIN
+  WHILE crew[k].lives DO INC(k) END; INC(spawns);
+  crew[k].lives := TRUE; crew[k].ended := FALSE; crew[k].closed := FALSE; crew[k].have := 0; crew[k].said := 0; crew[k].ready := 0; crew[k].most := 0;
+  Fake.Open(First + 3 * k, reader); Fake.Open(First + 3 * k + 1, writer); Fake.Open(First + 3 * k + 2, child); Fake.Mark(First + 3 * k + 1, 1, TRUE);
+  IF role = Quits THEN Quit(k)
+  ELSIF role # Silent THEN
+    Frames.Put(hello, Frames.Hello, 0, 0, 0, 0); FOR i := 0 TO Frames.Size - 1 DO crew[k].out[i] := hello[i] END; crew[k].most := Frames.Size; IF role = Slow THEN crew[k].most := 10 END;
+    IF role = Odd THEN Frames.Put(hello, Frames.Answer, 0, 0, 0, Frames.ReportSize); FOR i := 0 TO Frames.Size - 1 DO crew[k].out[i] := hello[i] END; INC(crew[k].most, Frames.ReportSize) END;
+    Go(k)
+  END
+RETURN 0
+END Spawn;
+
+PROCEDURE Of(VAR handle: Handle): INTEGER; RETURN (handle.id MOD Fake.Most - First) DIV 3 END Of;
+
+(* A message of helper k, and so many bytes of zero. *)
+PROCEDURE Say(k, kind, id, b, length: INTEGER);
+VAR i: INTEGER; header: Frames.Header;
+BEGIN
+  Frames.Put(header, kind, id, 0, b, length); FOR i := 0 TO Frames.Size - 1 DO crew[k].out[crew[k].most + i] := header[i] END;
+  INC(crew[k].most, Frames.Size); FOR i := 1 TO length DO crew[k].out[crew[k].most] := 0; INC(crew[k].most) END
+END Say;
+
+(* If all of a job is here, do it. *)
+PROCEDURE Work(k: INTEGER);
+VAR i, at, whole: INTEGER; header: Frames.Header; job: Frames.Frame;
+BEGIN
+  IF crew[k].have >= Frames.Size THEN
+    FOR i := 0 TO Frames.Size - 1 DO header[i] := crew[k].in[i] END; ASSERT(Frames.Get(header, job));
+    whole := Frames.Size + job.length; IF job.kind >= Frames.Replace THEN INC(whole, job.b) END;
+    IF crew[k].have = whole THEN
+      crew[k].path := ""; FOR i := 1 TO job.length DO crew[k].path := crew[k].path + STR(CHR(crew[k].in[Frames.Size + i - 1])) END;
+      crew[k].have := 0; at := crew[k].most;
+      IF (role = Good) OR (role = Held) THEN
+        FakeConsole.Begin; FOR i := 0 TO whole - 1 DO FakeConsole.Give(crew[k].in[i]) END; Helper.Work;
+        FOR i := Frames.Size TO FakeConsole.said - 1 DO crew[k].out[at] := FakeConsole.Out(i); INC(at) END   (* without the first hello *)
+      ELSIF role = Noisy THEN FOR i := 1 TO 60 DO crew[k].out[at] := 65; INC(at) END
+      ELSIF role = Stranger THEN Say(k, Frames.Answer, job.id + 1, 0, Frames.ReportSize)
+      ELSIF role = Much THEN Say(k, Frames.Data, job.id, 0, job.a + 1)
+      ELSIF role = Few THEN Say(k, Frames.Answer, job.id, 5, Frames.ReportSize)
+      ELSIF role = Twice THEN Say(k, Frames.Answer, job.id, 0, Frames.ReportSize); Say(k, Frames.Answer, job.id, 0, Frames.ReportSize)
+      ELSIF role = Dies THEN Quit(k)
+      ELSIF role = Shuts THEN crew[k].closed := TRUE; Fake.Mark(First + 3 * k, 0, TRUE)
+      END;
+      IF role < Stranger THEN crew[k].most := at END; IF role # Held THEN Go(k) END
+    END
+  END
+END Work;
+
+(* With a count of 0, AsyncIO asks which kind of handle this is. *)
+PROCEDURE Kind(VAR handle: Handle; end: INTEGER): INTEGER;
+VAR status, number: INTEGER;
+BEGIN
+  number := handle.id MOD Fake.Most - First; IF ~Fake.Alive(handle) THEN status := 5 ELSIF (number < 0) OR (number MOD 3 # end) THEN status := 8 END
+RETURN status
+END Kind;
+
+PROCEDURE ReadSome*(VAR handle: Handle; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR status, k: INTEGER;
+BEGIN
+  n := 0; status := Kind(handle, 0);
+  IF count > 0 THEN
+    k := Of(handle); WHILE (n < count) & (crew[k].said < crew[k].ready) DO data[start + n] := crew[k].out[crew[k].said]; INC(crew[k].said); INC(n) END;
+    IF n > 0 THEN status := 0 ELSIF crew[k].closed THEN status := 1 ELSE status := 3; Fake.Mark(First + 3 * k, 0, FALSE) END
+  END
+RETURN status
+END ReadSome;
+
+PROCEDURE WriteSome*(VAR handle: Handle; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR status, k: INTEGER;
+BEGIN
+  n := 0; status := Kind(handle, 1);
+  IF count > 0 THEN
+    k := Of(handle);
+    IF crew[k].ended THEN status := 1
+    ELSE
+      WHILE (n < count) & ((room = 0) OR (crew[k].have < room)) DO crew[k].in[crew[k].have] := data[start + n]; INC(crew[k].have); INC(n) END;
+      IF n > 0 THEN status := 0; Work(k) ELSE status := 3; Fake.Mark(First + 3 * k + 1, 1, FALSE) END
+    END
+  END
+RETURN status
+END WriteSome;
+
+PROCEDURE Close*(VAR handle: Handle): INTEGER;
+VAR k: INTEGER;
+BEGIN k := Of(handle); IF (handle.id MOD Fake.Most = First + 3 * k + 1) & ~stays THEN Quit(k) END; Fake.Shut(handle)
+RETURN 0
+END Close;
+
+PROCEDURE Kill*(VAR child: Handle): INTEGER; BEGIN INC(kills); killed := Fake.Monotonic(); Quit(Of(child)) RETURN 0 END Kill;
+
+PROCEDURE Reap*(VAR child: Handle; VAR code: INTEGER): INTEGER;
+VAR status, k: INTEGER;
+BEGIN
+  code := 0; status := Kind(child, 2);
+  IF status = 0 THEN
+    k := Of(child); IF Fake.ready[First + 3 * k + 2, 0] THEN crew[k].ended := TRUE END;
+    IF crew[k].ended & (early > 0) THEN DEC(early); status := 3
+    ELSIF crew[k].ended THEN crew[k].lives := FALSE; Fake.Shut(child); code := Status
+    ELSE status := 3
+    END
+  END
+RETURN status
+END Reap;
+END FakeWorkers.

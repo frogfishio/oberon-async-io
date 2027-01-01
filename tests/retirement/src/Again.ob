@@ -1,0 +1,127 @@
+(* The same questions for what only version 1.1 has: AwaitAgain, which lets the system go on watching between two waits, UDP sockets and handles. *)
+MODULE Again;
+IMPORT Async, P := AsyncIO, Cases, Fake, UDP := FakeUDP;
+CONST Always = 1000000;
+  Listener = Cases.Count;   (* the resource in Cases *)
+VAR deadline: INTEGER;
+
+PROCEDURE More(VAR p: P.Poller; VAR t: Async.Runtime; VAR step: Async.Step): INTEGER;
+RETURN P.AwaitAgain(p, t, step, deadline, step.context)
+END More;
+
+PROCEDURE Short(VAR p: P.Poller; VAR t: Async.Runtime; VAR step: Async.Step): INTEGER;
+RETURN P.Sleep(p, t, step, 1, 0)
+END Short;
+
+PROCEDURE Again(i: INTEGER): INTEGER; BEGIN deadline := P.Never RETURN Cases.Make(More, i) END Again;
+
+(* From now on the system goes on watching stream i for task i, which has its turn. *)
+PROCEDURE Keep(i: INTEGER);
+BEGIN Cases.New(i); ASSERT(Cases.Read(i, i) = Async.Ok); Cases.Serve(i, i, 0); ASSERT(Again(i) = Async.Ok); Cases.Serve(i, i, 0)
+END Keep;
+
+(* What the system goes on watching for task 0 is ready and not wanted. Taking it out is refused, and the watch is gone. Is a new wait served? *)
+PROCEDURE Lost(count: INTEGER; again: BOOLEAN);
+VAR status: INTEGER;
+BEGIN
+  Cases.Begin; Keep(0); ASSERT(Cases.Make(Short, 0) = Async.Ok); Cases.New(1); ASSERT(Cases.Read(1, 1) = Async.Ok);
+  Fake.Refuse(Fake.Removes, count, Fake.Lose); Fake.Mark(0, 0, TRUE); Cases.Nothing; ASSERT(Fake.refused > 0); Fake.Mark(0, 0, FALSE);
+  Fake.Pass(1); Cases.Comes(0, 0, 0);
+  IF again THEN status := Again(0) ELSE status := Cases.Read(0, 0) END;
+  ASSERT((status = Async.Ok) OR (status = P.Broken)); IF status = Async.Ok THEN Cases.Serve(0, 0, 0) END; Cases.Sleeps(0); Cases.Finish
+END Lost;
+
+(* Once somebody has said AwaitAgain, a look can end earlier. Data that is there at the deadline is found beside a refusal all the same. *)
+PROCEDURE Due;
+VAR i: INTEGER;
+BEGIN
+  Cases.Begin; Keep(0); Fake.Refuse(Fake.Removes, Always, Fake.Keep); Cases.Sleeps(0); Cases.New(5); ASSERT(Cases.Read(5, 5) = Async.Ok);
+  Fake.Mark(0, 0, TRUE); Cases.Quiet; ASSERT(Fake.refused > 0);
+  FOR i := 1 TO 4 DO Cases.New(i); ASSERT(Cases.ReadUntil(i, i, 5) = Async.Ok) END;
+  Fake.Pass(5); FOR i := 1 TO 4 DO Fake.Mark(i, 0, TRUE) END;
+  FOR i := 1 TO 4 DO Cases.Comes(i, Async.Succeeded, 0); Cases.Sleeps(i) END; Cases.Finish
+END Due;
+
+(* A stream stays ready for its reader and its writer, who say AwaitAgain each time, and so does the refused one, for which task 0 waits, too, if `wanted`.
+   Nobody starves. *)
+PROCEDURE Turns(wanted: BOOLEAN);
+VAR step: Async.Step; i: INTEGER; count: ARRAY 3 OF INTEGER;
+BEGIN
+  Cases.Begin; Keep(0); Fake.Refuse(Fake.Removes, Always, Fake.Keep); Cases.Sleeps(0); Cases.New(1); ASSERT(Cases.Read(1, 1) = Async.Ok);
+  Fake.Mark(0, 0, TRUE); Cases.Quiet; ASSERT(Fake.refused > 0); Cases.New(2); ASSERT(Cases.Write(2, 1) = Async.Ok);
+  IF wanted THEN Fake.Pass(1000000000); Cases.Comes(0, 0, 0); ASSERT(Again(0) = Async.Ok) END;
+  Fake.Mark(1, 0, TRUE); Fake.Mark(1, 1, TRUE);
+  FOR i := 1 TO 60 DO
+    ASSERT(Cases.Next(P.Forever, step) = Async.Ok); INC(count[step.context]); Cases.Set(step); ASSERT(Again(step.context) = Async.Ok)
+  END;
+  ASSERT((count[1] >= 15) & (count[2] >= 15)); ASSERT(~wanted OR (count[0] >= 15)); Cases.Finish
+END Turns;
+
+(* A refused stream is ready while its writer goes on waiting: it is watched for that alone, or the writer is told. AwaitAgain for the reader is accepted
+   only if the system says that it watches. *)
+PROCEDURE Side(effect: INTEGER);
+VAR status: INTEGER; step: Async.Step;
+BEGIN
+  Cases.Begin; Cases.New(1); ASSERT(Cases.Write(1, 0) = Async.Ok); Keep(0); ASSERT(Cases.Make(Short, 0) = Async.Ok);
+  Fake.Refuse(Fake.Changes, 2, effect); Fake.Mark(0, 0, TRUE); ASSERT(Cases.Next(0, step) = Async.Ok); ASSERT(step.context = 1);
+  ASSERT((step.outcome = Async.Failed) & (step.value = P.Broken)); Cases.Set(step); Cases.Sleeps(1); Fake.Mark(0, 0, FALSE); Fake.Pass(1); Cases.Comes(0, 0, 0);
+  status := Again(0); ASSERT((status = Async.Ok) OR (status = P.Broken)); IF status = Async.Ok THEN Cases.Serve(0, 0, 0) END; Cases.Sleeps(0); Cases.Finish
+END Side;
+
+(* A listener that is kept between two waits. Without a second set one cannot tell which it is, but one that somebody waits for is busy. *)
+PROCEDURE Listening;
+VAR i, before: INTEGER;
+BEGIN
+  Cases.Begin; Keep(0); Cases.Sleeps(0); Cases.New(1); ASSERT(Cases.Accept(1) = Async.Ok); Cases.New(2); Fake.Refuse(Fake.Creates, 3, Fake.Keep);
+  FOR i := 1 TO 3 DO ASSERT(Cases.Accept(2) = P.Busy) END; Cases.Sleeps(2); Fake.Refuse(Fake.Creates, 0, Fake.Keep);
+  (* It is kept for task 1, and the system refuses to take it out. AwaitAgain has nothing to change. *)
+  before := Fake.refused; Fake.Refuse(Fake.Removes, Always, Fake.Lose); FOR i := 1 TO 3 DO Cases.Serve(1, Listener, 0); ASSERT(Again(1) = Async.Ok) END;
+  ASSERT(Fake.refused = before); Cases.Serve(1, Listener, 0); ASSERT(Cases.Make(Short, 1) = Async.Ok); Cases.New(3); ASSERT(Cases.Read(3, 3) = Async.Ok);
+  Fake.Mark(Listener, 0, TRUE); Cases.Quiet; Fake.Mark(Listener, 0, FALSE); Fake.Pass(1); Cases.Comes(1, 0, 0);
+  FOR i := 1 TO 3 DO ASSERT(Again(1) = P.Broken) END; Cases.Obey; ASSERT(Again(1) = Async.Ok); Cases.Serve(1, Listener, 0); Cases.Sleeps(1); Cases.Finish
+END Listening;
+
+PROCEDURE Message(VAR p: P.Poller; VAR t: Async.Runtime; VAR step: Async.Step): INTEGER;
+VAR socket: UDP.Socket; BEGIN socket.handle := Cases.streams[0].handle RETURN P.AwaitMessage(p, t, step, socket, P.Never, 0) END Message;
+PROCEDURE Room(VAR p: P.Poller; VAR t: Async.Runtime; VAR step: Async.Step): INTEGER;
+VAR socket: UDP.Socket; BEGIN socket.handle := Cases.streams[0].handle RETURN P.AwaitRoom(p, t, step, socket, P.Never, 1) END Room;
+PROCEDURE Readable(VAR p: P.Poller; VAR t: Async.Runtime; VAR step: Async.Step): INTEGER;
+VAR handle: Fake.Handle; BEGIN handle := Cases.streams[0].handle RETURN P.AwaitReadable(p, t, step, handle, P.Never, 0) END Readable;
+PROCEDURE Writable(VAR p: P.Poller; VAR t: Async.Runtime; VAR step: Async.Step): INTEGER;
+VAR handle: Fake.Handle; BEGIN handle := Cases.streams[0].handle RETURN P.AwaitWritable(p, t, step, handle, P.Never, 1) END Writable;
+
+(* A socket or a handle is refused as a stream is: whatever is accepted is served, and the other task is not forgotten. *)
+PROCEDURE Kind(read, write: Cases.Call; effect: INTEGER);
+VAR i, status: INTEGER; step: Async.Step;
+BEGIN
+  Cases.Begin; Cases.New(0); ASSERT(Cases.Make(read, 0) = Async.Ok); Fake.Refuse(Fake.Removes, Always, effect); Cases.Serve(0, 0, 0);
+  FOR i := 1 TO 5 DO
+    status := Cases.Make(read, 0); ASSERT((status = Async.Ok) OR (status = P.Broken)); IF status = Async.Ok THEN Cases.Serve(0, 0, 0) ELSE Cases.Nap(0) END
+  END;
+  Cases.Obey; ASSERT(Cases.Make(read, 0) = Async.Ok); Cases.New(1); Fake.Refuse(Fake.Changes, 1, effect); ASSERT(Cases.Make(write, 1) = P.Broken); Cases.Sleeps(1);
+  Fake.Mark(0, 0, TRUE); ASSERT(Cases.Next(0, step) = Async.Ok); ASSERT(step.context = 0); ASSERT(step.outcome = Async.Succeeded); Cases.Set(step);
+  Cases.Sleeps(0); Cases.Finish
+END Kind;
+
+PROCEDURE Run*(name: STRING): BOOLEAN;
+VAR known: BOOLEAN;
+BEGIN
+  known := TRUE;
+  IF name = "AwaitAgain, refused once, watch gone" THEN Lost(1, TRUE)
+  ELSIF name = "AwaitAgain, refused for ever, watch gone" THEN Lost(Always, TRUE)
+  ELSIF name = "AwaitRead after AwaitAgain, refused for ever, watch gone" THEN Lost(Always, FALSE)
+  ELSIF name = "AwaitAgain, deadline beside a refusal" THEN Due
+  ELSIF name = "AwaitAgain, turns beside a refusal" THEN Turns(FALSE)
+  ELSIF name = "AwaitAgain, turns, refused during the look" THEN Turns(TRUE)
+  ELSIF name = "AwaitAgain, the other side refused, watch gone" THEN Side(Fake.Lose)
+  ELSIF name = "AwaitAgain, the other side refused, watch stays" THEN Side(Fake.Keep)
+  ELSIF name = "AwaitAgain for a listener" THEN Listening
+  ELSIF name = "UDP socket refused, watch gone" THEN Kind(Message, Room, Fake.Lose)
+  ELSIF name = "UDP socket refused, watch stays" THEN Kind(Message, Room, Fake.Keep)
+  ELSIF name = "handle refused, watch gone" THEN Kind(Readable, Writable, Fake.Lose)
+  ELSIF name = "handle refused, watch stays" THEN Kind(Readable, Writable, Fake.Keep)
+  ELSE known := FALSE
+  END
+RETURN known
+END Run;
+END Again.

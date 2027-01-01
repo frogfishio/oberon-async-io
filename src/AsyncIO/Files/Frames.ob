@@ -1,0 +1,83 @@
+(** Only for AsyncIO.Files: the messages between a program and its helpers. Your program never needs it. Each is a header of Size bytes, then exactly
+    `length` bytes. Numbers are big-endian.
+
+      0  4  F5 4F 46 48. F5 never occurs in UTF-8, so printed text is not taken for a message.
+      4  1  version
+      5  1  kind
+      6  2  zero
+      8  8  number of the job
+     16  8  a
+     24  8  b
+     32  8  length
+
+    kind      a                            b                   the bytes that follow
+    Read      offset in the file           how many bytes      the path in UTF-8
+    ReadAll   the most bytes               0                   the path
+    Replace   1 to sync, otherwise 0       size of the data    the path. After it comes the data, which `length` does not count.
+    Append    1 to sync, otherwise 0       size of the data    the same
+    Hello     0                            0                   none; a helper says it once, when it is ready
+    Data      0                            0                   a piece of what was read, 1 to Block bytes
+    Answer    the status, one of IO        bytes in the file   the report of IO.Files, six numbers
+
+    A helper answers each job with any number of Data, if the job reads, and one Answer. The end of its input ends the helper. *)
+MODULE AsyncIO.Files.Frames;
+IMPORT Binary;
+
+CONST
+  Hello* = 1; Read* = 2; ReadAll* = 3; Replace* = 4; Append* = 5; Data* = 6; Answer* = 7;
+  Size* = 40;   (* LIMITS.md#messages-to-helpers *)
+  (** The most bytes of one piece. *)
+  Block* = 65536;   (* LIMITS.md#file-block *)
+  (** The most bytes of a path in UTF-8. *)
+  MaxPath* = 4096;   (* LIMITS.md#file-path *)
+  ReportSize* = 48;   (* LIMITS.md#messages-to-helpers *)
+  Version* = 1;
+
+TYPE
+  Header* = ARRAY Size OF BYTE;
+  Frame* = RECORD kind*, id*, a*, b*, length*: INTEGER END;
+
+PROCEDURE Mark(i: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  CASE i OF 0: value := 0F5H | 1: value := 4FH | 2: value := 46H | 3: value := 48H END
+RETURN value
+END Mark;
+
+PROCEDURE Put*(VAR header: Header; kind, id, a, b, length: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO 3 DO header[i] := Mark(i) END;   (* LIMITS.md#messages-to-helpers *)
+  header[4] := Version; header[5] := kind; header[6] := 0; header[7] := 0; i := 8;
+  ASSERT(Binary.WriteI64BE(header, i, id)); ASSERT(Binary.WriteI64BE(header, i, a));
+  ASSERT(Binary.WriteI64BE(header, i, b)); ASSERT(Binary.WriteI64BE(header, i, length))
+END Put;
+
+(* Do a, b and length fit the kind? *)
+PROCEDURE Sound(f: Frame): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  IF f.kind = Hello THEN ok := (f.id = 0) & (f.length = 0)
+  ELSIF f.kind = Data THEN ok := (f.length > 0) & (f.length <= Block)
+  ELSIF f.kind = Answer THEN ok := (f.length = ReportSize) & (f.a >= 0) & (f.b >= 0)
+  ELSE
+    ok := (f.length >= 0) & (f.length <= MaxPath) & (f.b >= 0) & ((f.kind # Read) OR (f.b <= Block))
+          & ((f.kind # Append) OR (f.b <= Block))
+  END
+RETURN ok
+END Sound;
+
+(** Read a header. FALSE if it is none that can be; then `frame` is unchanged. *)
+PROCEDURE Get*(VAR header: Header; VAR frame: Frame): BOOLEAN;
+VAR f: Frame; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (header[4] = Version) & (header[5] >= Hello) & (header[5] <= Answer) & (header[6] = 0) & (header[7] = 0);
+  FOR i := 0 TO 3 DO ok := ok & (header[i] = Mark(i)) END;   (* LIMITS.md#messages-to-helpers *)
+  f.kind := header[5]; i := 8;
+  ASSERT(Binary.ReadI64BE(header, i, f.id)); ASSERT(Binary.ReadI64BE(header, i, f.a));
+  ASSERT(Binary.ReadI64BE(header, i, f.b)); ASSERT(Binary.ReadI64BE(header, i, f.length));
+  ok := ok & (f.id >= 0) & Sound(f);
+  IF ok THEN frame := f END
+RETURN ok
+END Get;
+END AsyncIO.Files.Frames.

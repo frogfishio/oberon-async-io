@@ -1,0 +1,11 @@
+[package]
+name = "@oberon/async-io-example-library"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+files = ["src/**"]
+
+[dependencies]
+"@oberon/async-io" = "^1.0.0"
+"@oberon/async" = "^1.0.0"
+"@oberon/stdlib" = "^1.2.0"

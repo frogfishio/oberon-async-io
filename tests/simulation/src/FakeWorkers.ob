@@ -1,0 +1,14 @@
+(* What AsyncIO uses of Host.Workers. The handles here are neither input nor output of a worker; tests/handles has real ones. *)
+MODULE FakeWorkers;
+IMPORT Fake;
+
+PROCEDURE ReadSome*(VAR handle: Fake.Handle; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+BEGIN ASSERT(count = 0); n := 0
+RETURN 8
+END ReadSome;
+
+PROCEDURE WriteSome*(VAR handle: Fake.Handle; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+BEGIN ASSERT(count = 0); n := 0
+RETURN 8
+END WriteSome;
+END FakeWorkers.

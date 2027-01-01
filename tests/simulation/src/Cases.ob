@@ -1,0 +1,226 @@
+(* Single promises of AsyncIO on Fake, step by step: what the system watches and when, and what happens when it refuses. *)
+MODULE Cases;
+IMPORT Async, AsyncIO, Fake, TCP := FakeTCP;
+CONST Many = 20; Room = 200; Hour = 3600000;   (* Room: so many can wait at once; the runner makes it so few. *)
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; streams: ARRAY Room + 1 OF TCP.Stream; listener: TCP.Listener; steps: ARRAY Room OF Async.Step;
+
+PROCEDURE Begin(order: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  Fake.Start(order, TRUE, 0, 1); ASSERT(Async.Open(tasks, Room) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  FOR i := 0 TO Room DO Fake.Open(i, streams[i].handle) END; Fake.Open(Room + 1, listener.handle)
+END Begin;
+
+PROCEDURE Finish;
+VAR i: INTEGER; result: Async.Result;
+BEGIN
+  FOR i := 0 TO 2 DO Fake.Refuse(i, 0, 0) END;
+  ASSERT(AsyncIO.Close(poller, tasks) = Async.Ok); ASSERT(Async.Shutdown(tasks) = Async.Ok); WHILE Async.Drain(tasks, result) = Async.Ok DO END;
+  FOR i := 0 TO Room DO Fake.Shut(streams[i].handle) END; Fake.Shut(listener.handle)
+END Finish;
+
+PROCEDURE Next(limit: INTEGER; VAR step: Async.Step): INTEGER;
+BEGIN Fake.Rest
+RETURN AsyncIO.Next(poller, tasks, limit, step)
+END Next;
+
+(* Step i comes from task i, with this outcome and value. *)
+PROCEDURE Comes(i, outcome, value: INTEGER);
+VAR step: Async.Step;
+BEGIN
+  ASSERT(Next(0, step) = Async.Ok); ASSERT(step.id = steps[i].id); ASSERT(step.outcome = outcome); ASSERT(step.value = value); steps[i] := step
+END Comes;
+
+PROCEDURE New(i: INTEGER);
+BEGIN ASSERT(Async.Spawn(tasks, i, steps[i].id) = Async.Ok); Comes(i, 0, 0)
+END New;
+
+PROCEDURE Quiet(); VAR step: Async.Step; BEGIN ASSERT(Next(0, step) = Async.Empty) END Quiet;
+PROCEDURE Read(i, stream: INTEGER): INTEGER; RETURN AsyncIO.AwaitRead(poller, tasks, steps[i], streams[stream], AsyncIO.Never, 0) END Read;
+PROCEDURE Write(i, stream: INTEGER): INTEGER; RETURN AsyncIO.AwaitWrite(poller, tasks, steps[i], streams[stream], AsyncIO.Never, 0) END Write;
+PROCEDURE Again(i: INTEGER): INTEGER; RETURN AsyncIO.AwaitAgain(poller, tasks, steps[i], AsyncIO.Never, 0) END Again;
+(* Only one task has its turn at a time, so each one waits or sleeps before the next one comes. Something else lets a sleeping task go on: the time. *)
+PROCEDURE Sleeps(i: INTEGER); BEGIN ASSERT(AsyncIO.Sleep(poller, tasks, steps[i], 1000, 0) = Async.Ok) END Sleeps;
+PROCEDURE Awakes(i: INTEGER); BEGIN Fake.Pass(1000); Comes(i, 0, 0) END Awakes;
+(* Something comes, the task goes on and takes it. *)
+PROCEDURE Serve(i, stream: INTEGER); BEGIN Fake.Mark(stream, 0, TRUE); Comes(i, Async.Succeeded, 0); Fake.Mark(stream, 0, FALSE) END Serve;
+
+(* Somebody else let the task go on, and it waits for something else, or for the same. What it waited for before does not wake it. *)
+PROCEDURE Resumed;
+BEGIN
+  Begin(Fake.Fair); New(1); ASSERT(Write(1, 0) = Async.Ok); New(0); ASSERT(Read(0, 0) = Async.Ok);
+  ASSERT(Async.Resume(tasks, steps[0].id, Async.Cancelled, 7) = Async.Ok); Comes(0, Async.Cancelled, 7); ASSERT(Read(0, 1) = Async.Ok);
+  Fake.Mark(0, 0, TRUE); Quiet; Serve(0, 1);
+  ASSERT(Again(0) = Async.Ok); ASSERT(Async.Resume(tasks, steps[0].id, Async.Cancelled, 7) = Async.Ok); Comes(0, Async.Cancelled, 7);
+  ASSERT(Again(0) = Async.Ok); Serve(0, 1); Sleeps(0); Finish
+END Resumed;
+
+(* Before the first AwaitAgain that says Ok, nothing is watched that nobody waits for. *)
+PROCEDURE NotYet;
+BEGIN
+  Begin(Fake.Fair); New(0); ASSERT(Again(0) = Async.Invalid); ASSERT(Read(0, 0) = Async.Ok); Serve(0, 0); ASSERT(Fake.Watched(0) = 0); Sleeps(0);
+  New(1); ASSERT(Read(1, 0) = Async.Ok); Awakes(0); ASSERT(Again(0) = AsyncIO.Busy); Sleeps(0); Serve(1, 0); ASSERT(Fake.Watched(0) = 0);
+  ASSERT(Read(1, 1) = Async.Ok); Serve(1, 1); Fake.Shut(streams[1].handle); ASSERT(Again(1) = AsyncIO.Gone);
+  ASSERT(Read(1, 2) = Async.Ok); Serve(1, 2); ASSERT(Fake.Watched(2) = 0);
+  ASSERT(Again(1) = Async.Ok); Serve(1, 2); ASSERT(Fake.Watched(2) = 1); Sleeps(1); Finish;
+  Begin(Fake.Fair); New(0); ASSERT(Read(0, 0) = Async.Ok); Serve(0, 0); ASSERT(Fake.Watched(0) = 0); Sleeps(0); Finish   (* It is as new after Open. *)
+END NotYet;
+
+(* From then on a task that says AwaitAgain changes nothing in the system, and what is watched without need goes as soon as that is seen. *)
+PROCEDURE Kept;
+VAR i, changes: INTEGER; result: Async.Result;
+BEGIN
+  Begin(Fake.Fair); New(0); ASSERT(Read(0, 0) = Async.Ok); Serve(0, 0); ASSERT(Again(0) = Async.Ok); Serve(0, 0);
+  changes := Fake.changes; FOR i := 1 TO 100 DO ASSERT(Again(0) = Async.Ok); Quiet; Serve(0, 0) END; ASSERT(Fake.changes = changes);
+  (* It is ready again while the task does something else, and somebody waits for something. *)
+  Sleeps(0); New(1); ASSERT(Read(1, 1) = Async.Ok); Quiet; ASSERT(Fake.Watched(0) = 1); Fake.Mark(0, 0, TRUE); Quiet; ASSERT(Fake.Watched(0) = 0);
+  (* The task waits for something else. *)
+  Serve(1, 1); ASSERT(Again(1) = Async.Ok); Serve(1, 1); ASSERT(Fake.Watched(1) = 1); ASSERT(Read(1, 2) = Async.Ok); ASSERT(Fake.Watched(1) = 0);
+  (* A second task waits for what is kept for the first one, and then the first one again. *)
+  Serve(1, 2); Sleeps(1); New(2); ASSERT(Read(2, 2) = Async.Ok); Fake.Pass(1000); Comes(0, 0, 0); Sleeps(0); Comes(1, 0, 0);
+  ASSERT(Again(1) = AsyncIO.Busy); Sleeps(1); Serve(2, 2); ASSERT(Read(2, 3) = Async.Ok); Fake.Pass(1000); Comes(0, 0, 0); Sleeps(0); Comes(1, 0, 0);
+  ASSERT(Again(1) = Async.Ok); Serve(1, 2);
+  (* The task has ended. *)
+  ASSERT(Fake.Watched(2) = 1); ASSERT(Async.Complete(tasks, steps[1], Async.Succeeded, 0) = Async.Ok);
+  ASSERT(Async.Take(tasks, steps[1].id, result) = Async.Ok); Quiet; ASSERT(Fake.Watched(2) = 0);
+  (* A stream is closed while it is kept, and another one gets its place. The task does not take the one for the other. *)
+  Serve(2, 3); ASSERT(Fake.Watched(3) = 1); Sleeps(2); Fake.Shut(streams[3].handle); Quiet; New(3); ASSERT(Read(3, 4) = Async.Ok);
+  New(4); ASSERT(Read(4, 5) = Async.Ok); Fake.Pass(1000); Comes(0, 0, 0); Sleeps(0); Comes(2, 0, 0); ASSERT(Again(2) = AsyncIO.Gone); Sleeps(2);
+  Serve(4, 5); Sleeps(4); Finish
+END Kept;
+
+(* So many go on that the last ones have no turn before the next look. The system does not go on watching for them, as it would name them in vain. *)
+PROCEDURE Crowd;
+VAR i, watched: INTEGER;
+BEGIN
+  Begin(Fake.Fair); New(0); ASSERT(Read(0, 0) = Async.Ok); Serve(0, 0); ASSERT(Again(0) = Async.Ok);
+  FOR i := 1 TO Many - 1 DO New(i); ASSERT(Read(i, i) = Async.Ok) END;
+  Quiet; FOR i := 0 TO Many - 1 DO Fake.Mark(i, 0, TRUE) END; Comes(0, Async.Succeeded, 0);
+  watched := 0; FOR i := 0 TO Many - 1 DO INC(watched, Fake.Watched(i)) END; ASSERT(watched = 16); Sleeps(0); Finish
+END Crowd;
+
+(* The system refuses to take out a stream that nobody waits for. Next must not ask for it for ever, the others go on, and all is well once it obeys. *)
+PROCEDURE Refused;
+VAR step: Async.Step; i: INTEGER;
+BEGIN
+  Begin(Fake.Fair); New(0); ASSERT(Read(0, 0) = Async.Ok); New(1); ASSERT(Read(1, 1) = Async.Ok); Fake.Refuse(Fake.Removes, 0, 1000);
+  Fake.Mark(0, 0, TRUE); Comes(0, Async.Succeeded, 0); ASSERT(AsyncIO.Sleep(poller, tasks, steps[0], Hour, 0) = Async.Ok); ASSERT(Fake.Watched(0) = 1);
+  FOR i := 1 TO 5 DO ASSERT(Next(50, step) = Async.Empty) END;
+  Fake.Mark(1, 0, TRUE); i := 0; REPEAT INC(i); ASSERT(i < 5) UNTIL Next(AsyncIO.Forever, step) = Async.Ok; ASSERT(step.id = steps[1].id); steps[1] := step;
+  ASSERT(Read(1, 0) = Async.Ok); Comes(1, Async.Succeeded, 0); Fake.Mark(0, 0, FALSE); Fake.Mark(1, 0, FALSE);   (* It can be waited for. *)
+  ASSERT(Read(1, 2) = Async.Ok); Fake.Refuse(Fake.Removes, 0, 0); Quiet; ASSERT(Fake.Watched(0) + Fake.Watched(1) = 0); Serve(1, 2);
+  ASSERT(AsyncIO.AwaitClient(poller, tasks, steps[1], listener, AsyncIO.Never, 0) = Async.Ok); Fake.Refuse(Fake.Removes, 0, 1000);
+  Fake.Mark(Room + 1, 0, TRUE); Comes(1, Async.Succeeded, 0);   (* There is no way to ask the system whether it still watches a listener. *)
+  ASSERT(AsyncIO.AwaitClient(poller, tasks, steps[1], listener, AsyncIO.Never, 0) = AsyncIO.Broken); Fake.Refuse(Fake.Removes, 0, 0);
+  ASSERT(AsyncIO.AwaitClient(poller, tasks, steps[1], listener, AsyncIO.Never, 0) = Async.Ok);
+  Comes(1, Async.Succeeded, 0); Sleeps(1); Finish
+END Refused;
+
+(* What is kept for a task goes when it waits for something else, or for the other side, even if another task still waits there. *)
+PROCEDURE Moved;
+BEGIN
+  Begin(Fake.Fair); New(0); ASSERT(Write(0, 0) = Async.Ok); New(1); ASSERT(Read(1, 0) = Async.Ok); Serve(1, 0); ASSERT(Again(1) = Async.Ok);
+  Serve(1, 0); ASSERT(Fake.Watched(0) = 3); ASSERT(Read(1, 1) = Async.Ok); Quiet; ASSERT(Fake.Watched(0) = 2);
+  Serve(1, 1); ASSERT(Read(1, 0) = Async.Ok); Serve(1, 0); ASSERT(Again(1) = Async.Ok); Quiet; Serve(1, 0); ASSERT(Fake.Watched(0) = 3); Sleeps(1);
+  Fake.Mark(0, 0, TRUE); Quiet; ASSERT(Fake.Watched(0) = 2); Quiet; ASSERT(Fake.Watched(0) = 2); Fake.Mark(0, 0, FALSE);
+  Fake.Mark(0, 1, TRUE); Comes(0, Async.Succeeded, 0); Fake.Mark(0, 1, FALSE); ASSERT(Read(0, 1) = Async.Ok); Awakes(1);
+  ASSERT(Write(1, 0) = Async.Ok); Quiet; ASSERT(Fake.Watched(0) = 2); Finish
+END Moved;
+
+(* A task that never takes what is there is ready again and again, and the system names it first each time. The other one goes on all the same, after
+   four looks, or at once if a deadline is due. Afterwards the system goes on watching as before. *)
+PROCEDURE Hidden;
+VAR i, calls, changes: INTEGER; step: Async.Step;
+BEGIN
+  Begin(Fake.Fixed); New(0); ASSERT(Read(0, 0) = Async.Ok); Serve(0, 0); ASSERT(Again(0) = Async.Ok); New(1); ASSERT(Read(1, 1) = Async.Ok);
+  New(2); ASSERT(Read(2, 2) = Async.Ok); Fake.Mark(0, 0, TRUE); Fake.Mark(1, 0, TRUE); calls := 0;
+  REPEAT
+    INC(calls); ASSERT(calls <= 68); ASSERT(Next(0, step) = Async.Ok);
+    IF step.id = steps[0].id THEN steps[0] := step; ASSERT(Again(0) = Async.Ok) END
+  UNTIL step.id = steps[1].id;
+  steps[1] := step; ASSERT(step.outcome = Async.Succeeded); Fake.Mark(0, 0, FALSE); Sleeps(1); calls := 0;
+  WHILE Next(0, step) = Async.Ok DO ASSERT(step.id = steps[0].id); steps[0] := step; ASSERT(Again(0) = Async.Ok) END;
+  Quiet; Serve(0, 0); ASSERT(Again(0) = Async.Ok); changes := Fake.changes;
+  FOR i := 1 TO 20 DO Quiet; Serve(0, 0); ASSERT(Again(0) = Async.Ok) END; ASSERT(Fake.changes = changes); Finish;
+  (* A deadline is due: everything is seen first, and what was named in vain is not watched any more. *)
+  Begin(Fake.Fixed); New(0); ASSERT(Read(0, 0) = Async.Ok); Serve(0, 0); ASSERT(Again(0) = Async.Ok); New(1); ASSERT(Write(1, 0) = Async.Ok);
+  New(2); ASSERT(AsyncIO.AwaitRead(poller, tasks, steps[2], streams[2], AsyncIO.Later(10), 0) = Async.Ok); Quiet; Fake.Pass(10);
+  Fake.Mark(0, 0, TRUE); Fake.Mark(0, 1, TRUE); Fake.Mark(2, 0, TRUE); Comes(0, Async.Succeeded, 0); ASSERT(Fake.Watched(0) = 0); Sleeps(0);
+  Comes(1, Async.Succeeded, 0); Sleeps(1); Comes(2, Async.Succeeded, 0); Sleeps(2); Finish
+END Hidden;
+
+(* The time runs on while Next works. A deadline that comes after the last socket was seen is left for the next look. *)
+PROCEDURE Clock;
+VAR i: INTEGER; step: Async.Step; gone: BOOLEAN;
+BEGIN
+  FOR i := 1 TO 100 DO
+    Begin(Fake.Fixed); New(0); ASSERT(Read(0, 0) = Async.Ok); Serve(0, 0); ASSERT(Again(0) = Async.Ok);
+    New(1); ASSERT(AsyncIO.AwaitRead(poller, tasks, steps[1], streams[1], AsyncIO.Later(i), 0) = Async.Ok); Quiet;
+    Fake.Hurry(10000000); Fake.Mark(0, 0, TRUE); Fake.Mark(1, 0, TRUE); gone := FALSE;
+    REPEAT
+      ASSERT(Next(0, step) = Async.Ok); ASSERT(step.outcome = Async.Succeeded); gone := step.id = steps[1].id;
+      IF ~gone THEN steps[0] := step; ASSERT(Again(0) = Async.Ok) END
+    UNTIL gone;
+    steps[1] := step; ASSERT(AsyncIO.Sleep(poller, tasks, step, Hour, 0) = Async.Ok); Finish
+  END
+END Clock;
+
+(* The system watches one stream for each task that can be, and nearly all these tasks are ended. That is no reason to refuse a new one. *)
+PROCEDURE Crammed;
+VAR i: INTEGER; result: Async.Result;
+BEGIN
+  Begin(Fake.Fair);
+  FOR i := 0 TO Room - 1 DO
+    New(i); ASSERT(Read(i, i) = Async.Ok); Serve(i, i); ASSERT(Again(i) = Async.Ok); Serve(i, i);
+    ASSERT(AsyncIO.Sleep(poller, tasks, steps[i], Hour, 0) = Async.Ok)
+  END;
+  FOR i := 0 TO Room - 1 DO ASSERT(Fake.Watched(i) = 1) END;
+  FOR i := 1 TO Room - 1 DO ASSERT(Async.Cancel(tasks, steps[i].id) = Async.Ok); ASSERT(Async.Take(tasks, steps[i].id, result) = Async.Ok) END;
+  New(1); ASSERT(Fake.Watched(1) = 1); ASSERT(Read(1, Room) = Async.Ok); Serve(1, Room); Sleeps(1); Finish
+END Crammed;
+
+(* A library takes over the poller. Only its key gives steps and ends that, whatever became of the key and of the poller since. *)
+PROCEDURE TakenOver;
+VAR key, copy, empty, second: AsyncIO.Key; step: Async.Step; other: Async.Runtime;
+BEGIN
+  Begin(Fake.Fair); New(0); step.id := -5;
+  ASSERT(AsyncIO.NextReserved(poller, tasks, empty, 0, 0, step) = Async.Invalid); ASSERT(AsyncIO.Release(poller, tasks, empty) = Async.Invalid);   (* Nobody has. *)
+  ASSERT(AsyncIO.Reserve(poller, other, key) = Async.Invalid); ASSERT(AsyncIO.Reserve(poller, tasks, key) = Async.Ok); copy := key;
+  ASSERT(Next(0, step) = AsyncIO.Reserved); ASSERT(AsyncIO.Close(poller, tasks) = AsyncIO.Reserved);
+  ASSERT(AsyncIO.Reserve(poller, tasks, second) = Async.Invalid); ASSERT(AsyncIO.Reserve(poller, tasks, key) = Async.Invalid);
+  ASSERT(AsyncIO.NextReserved(poller, tasks, empty, 0, 0, step) = Async.Invalid); ASSERT(AsyncIO.Release(poller, tasks, second) = Async.Invalid);
+  ASSERT(AsyncIO.NextReserved(poller, other, key, 0, 0, step) = Async.Invalid); ASSERT(AsyncIO.Release(poller, other, key) = Async.Invalid); ASSERT(step.id = -5);
+  ASSERT(Read(0, 0) = Async.Ok); Fake.Mark(0, 0, TRUE); ASSERT(Next(0, step) = AsyncIO.Reserved); ASSERT(Async.Status(tasks, steps[0].id) = Async.Waiting);
+  ASSERT(AsyncIO.NextReserved(poller, tasks, copy, 0, 0, step) = Async.Ok); ASSERT(step.id = steps[0].id); steps[0] := step; Sleeps(0);   (* A copy is as good. *)
+  ASSERT(AsyncIO.Release(poller, tasks, key) = Async.Ok); ASSERT(AsyncIO.Release(poller, tasks, key) = Async.Invalid);
+  ASSERT(AsyncIO.Release(poller, tasks, copy) = Async.Invalid); ASSERT(AsyncIO.NextReserved(poller, tasks, copy, 0, 0, step) = Async.Invalid);   (* It is used up. *)
+  ASSERT(AsyncIO.Reserve(poller, tasks, copy) = Async.Invalid); Awakes(0); Sleeps(0);
+  ASSERT(AsyncIO.Reserve(poller, tasks, key) = Async.Ok); ASSERT(AsyncIO.Release(poller, tasks, copy) = Async.Invalid);   (* The old key does not fit the new lock. *)
+  ASSERT(AsyncIO.NextReserved(poller, tasks, copy, 0, 0, step) = Async.Invalid); copy := key; ASSERT(AsyncIO.Release(poller, tasks, key) = Async.Ok); Finish;
+  Begin(Fake.Fair); New(0); Sleeps(0);   (* The poller is another one after Close and Open. *)
+  ASSERT(AsyncIO.NextReserved(poller, tasks, copy, 0, 0, step) = Async.Invalid); ASSERT(AsyncIO.Release(poller, tasks, copy) = Async.Invalid);
+  ASSERT(AsyncIO.Reserve(poller, tasks, key) = Async.Ok); ASSERT(AsyncIO.NextReserved(poller, tasks, copy, 0, 0, step) = Async.Invalid);
+  ASSERT(AsyncIO.Release(poller, tasks, key) = Async.Ok); Awakes(0); Sleeps(0); Finish
+END TakenOver;
+
+(* The system gives no second set, so the poller does not open. It keeps nothing of the first one. *)
+PROCEDURE NoSet;
+VAR sets: ARRAY Fake.MaxSets OF Fake.Handle; i: INTEGER;
+BEGIN
+  Fake.Start(Fake.Fair, TRUE, 0, 1); FOR i := 1 TO Fake.MaxSets - 1 DO ASSERT(Fake.Create(sets[i]) = 0) END;
+  FOR i := 1 TO 3 DO ASSERT(AsyncIO.Open(poller) = AsyncIO.Broken) END;
+  ASSERT(Fake.Create(sets[0]) = 0); FOR i := 0 TO Fake.MaxSets - 1 DO ASSERT(Fake.Close(sets[i]) = 0) END; Begin(Fake.Fair); New(0); Sleeps(0); Finish
+END NoSet;
+
+(* The system refuses to take a stream out of the set that only tells which stream it is. Later that is not taken for the next one that is looked for. *)
+PROCEDURE Mistaken;
+VAR i: INTEGER;
+BEGIN
+  Begin(Fake.Fair); FOR i := 0 TO 3 DO ASSERT(Async.Spawn(tasks, i, steps[i].id) = Async.Ok) END;   (* Nothing is checked between their first steps. *)
+  Comes(0, 0, 0); ASSERT(Read(0, 0) = Async.Ok); Comes(1, 0, 0); Fake.Refuse(Fake.Removes, 0, 2); ASSERT(Write(1, 0) = Async.Ok);
+  Comes(2, 0, 0); ASSERT(Read(2, 1) = Async.Ok); Comes(3, 0, 0); ASSERT(Write(3, 1) = Async.Ok);
+  Fake.Mark(1, 1, TRUE); Comes(3, Async.Succeeded, 0); Sleeps(3); Fake.Mark(0, 1, TRUE); Comes(1, Async.Succeeded, 0); Sleeps(1); Finish
+END Mistaken;
+
+PROCEDURE All*; BEGIN Resumed; NotYet; Kept; Crowd; Refused; Moved; Hidden; Clock; Crammed; TakenOver; NoSet; Mistaken END All;
+END Cases.

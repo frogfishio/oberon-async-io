@@ -1,0 +1,284 @@
+(* Random programs on Fake. Each has tasks that wait, sleep, yield, end and are cancelled, while streams become ready, are read, hang up, close and
+   open again. After every call of Next the test knows what must have happened. It prints one line for each program, with a number made of every
+   status, step, outcome, value and time in their order. ../check.capt compares these lines of the library with those of version 1.0.0.
+
+   Arguments: "old" (only calls of 1.0.0) or "again" (also AwaitAgain and the other waits of 1.1.0); the first program; how many. With one program
+   and "trace" after it, it prints everything. The runner takes out the lines that end in 1.1 for version 1.0.0. *)
+MODULE Main;
+IMPORT
+  Cases,               (* 1.1 *)
+  UDP := FakeUDP,      (* 1.1 *)
+  Async, AsyncIO, Fake, TCP := FakeTCP, Process, Text, Console := IO.Console;
+
+CONST
+  MaxTasks = 200; Steps = 700;
+  Listening = 3; Message = 2; Pipe = 1;   (* the kind is the remainder of the number by 4; the others are streams *)
+  (* Between two looks at the sockets, 16 tasks can go on, so a look comes with every 17th call of Next. With AwaitAgain, 3 looks in a row can end
+     before a ready socket was named, if the system names others first. LIMITS.md#once-around *)
+  Between = 17; Looks = 4;
+
+TYPE
+  Task = RECORD
+    id, context: INTEGER; waits: BOOLEAN;     (* what the test told it *)
+    knows: BOOLEAN; resource, side, life: INTEGER;   (* what it waited for last; `life` is the handle *)
+    deadline: INTEGER;
+    stopped, wasReady, wokeReady, done: BOOLEAN;   (* done: it goes on already, and wokeReady says whether it was ready then *)
+    hungry, late: INTEGER                      (* for how many calls of Next it has been ready, or its resource closed *)
+  END;
+
+VAR
+  tasks: Async.Runtime; poller: AsyncIO.Poller; task: ARRAY MaxTasks OF Task; handles: ARRAY Fake.MaxResources OF Fake.Handle;
+  seed, contexts, many, resources, sum, bad, hungriest, latest, again, faults, program: INTEGER; tracing, news, foreign, closes: BOOLEAN;
+
+PROCEDURE Say(line: STRING); BEGIN ASSERT(Console.PrintLine(line) = 0) END Say;
+PROCEDURE N(i: INTEGER): STRING; RETURN " " + Text.FromInt(i) END N;
+
+(* Everything that a program can see comes through here. *)
+PROCEDURE See(what: STRING; a, b, c, d: INTEGER);
+BEGIN
+  sum := (sum * 1000003 + a) MOD 1000000007; sum := (sum * 1000003 + b) MOD 1000000007; sum := (sum * 1000003 + c) MOD 1000000007;
+  sum := (sum * 1000003 + d) MOD 1000000007; IF tracing THEN Say(what + N(a) + N(b) + N(c) + N(d)) END
+END See;
+
+PROCEDURE Wrong(what: STRING; k: INTEGER);
+BEGIN INC(bad); IF bad < 10 THEN Say("WRONG in program" + N(program) + ": " + what + ", task" + N(k) + ", resource" + N(task[k].resource) + ", side" + N(task[k].side)) END
+END Wrong;
+
+PROCEDURE Random(below: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 4096 MOD below
+END Random;
+
+PROCEDURE Context(k: INTEGER): INTEGER; BEGIN INC(contexts); task[k].context := contexts RETURN contexts END Context;
+PROCEDURE Status(k: INTEGER): INTEGER; RETURN Async.Status(tasks, task[k].id) END Status;
+PROCEDURE Waiting(k: INTEGER): BOOLEAN; RETURN task[k].waits & (Status(k) = Async.Waiting) END Waiting;
+PROCEDURE Alive(k: INTEGER): BOOLEAN; RETURN Fake.id[task[k].resource] = task[k].life END Alive;
+PROCEDURE Ready(k: INTEGER): BOOLEAN; RETURN Alive(k) & (Fake.ready[task[k].resource, task[k].side] OR Fake.hung[task[k].resource]) END Ready;
+
+PROCEDURE Spawn(k: INTEGER);
+BEGIN ASSERT(Async.Spawn(tasks, Context(k), task[k].id) = Async.Ok); task[k].knows := FALSE; task[k].waits := FALSE
+END Spawn;
+
+(* What should a wait for this say? *)
+PROCEDURE Expected(k, resource, side: INTEGER): INTEGER;
+VAR j, status: INTEGER;
+BEGIN
+  status := Async.Ok;
+  IF Fake.id[resource] = 0 THEN status := AsyncIO.Gone
+  ELSE
+    FOR j := 0 TO many - 1 DO
+      IF (j # k) & Waiting(j) & (task[j].resource = resource) & (task[j].side = side) & Alive(j) THEN status := AsyncIO.Busy END
+    END
+  END
+RETURN status
+END Expected;
+
+PROCEDURE Judge(k, status, expected: INTEGER);
+BEGIN
+  IF (status # expected) & ~((faults > 0) & (status = AsyncIO.Broken)) & ~((status = Async.Full) & (expected # Async.Ok)) THEN
+    Wrong("a wait said" + N(status) + " and not" + N(expected), k)
+  END
+END Judge;
+
+PROCEDURE Deadline(k: INTEGER): INTEGER;
+VAR time: INTEGER;
+BEGIN
+  CASE Random(6) OF 0: time := AsyncIO.Later(0) | 1, 2: time := AsyncIO.Later(Random(20)) | 3, 4, 5: time := AsyncIO.Never END;
+  task[k].deadline := time
+RETURN time
+END Deadline;
+
+PROCEDURE Rests(k, resource, side: INTEGER);
+BEGIN
+  task[k].waits := TRUE; task[k].knows := TRUE; task[k].resource := resource; task[k].side := side; task[k].life := Fake.id[resource];
+  task[k].stopped := FALSE; task[k].done := FALSE; task[k].wokeReady := FALSE; task[k].hungry := 0; task[k].late := 0
+END Rests;
+
+PROCEDURE Await(k: INTEGER; step: Async.Step; resource, side: INTEGER): INTEGER;
+VAR status, time, expected, kind, context: INTEGER; stream: TCP.Stream; listener: TCP.Listener;
+  socket: UDP.Socket;   (* 1.1 *)
+BEGIN
+  kind := resource MOD 4; IF kind = Listening THEN side := 0 END; time := Deadline(k); expected := Expected(k, resource, side); context := Context(k);
+  stream.handle := handles[resource]; listener.handle := handles[resource];
+  socket.handle := handles[resource];   (* 1.1 *)
+  IF kind = Listening THEN status := AsyncIO.AwaitClient(poller, tasks, step, listener, time, context)
+  ELSIF news & (kind = Message) & (side = 0) THEN status := AsyncIO.AwaitMessage(poller, tasks, step, socket, time, context)               (* 1.1 *)
+  ELSIF news & (kind = Message) THEN status := AsyncIO.AwaitRoom(poller, tasks, step, socket, time, context)                               (* 1.1 *)
+  ELSIF news & (kind = Pipe) & (side = 0) THEN status := AsyncIO.AwaitReadable(poller, tasks, step, handles[resource], time, context)      (* 1.1 *)
+  ELSIF news & (kind = Pipe) THEN status := AsyncIO.AwaitWritable(poller, tasks, step, handles[resource], time, context)                   (* 1.1 *)
+  ELSIF side = 0 THEN status := AsyncIO.AwaitRead(poller, tasks, step, stream, time, context)
+  ELSE status := AsyncIO.AwaitWrite(poller, tasks, step, stream, time, context)
+  END;
+  IF faults > 0 THEN expected := Expected(k, resource, side) END;   (* The call can end the wait of another task, with Broken. *)
+  IF news THEN Judge(k, status, expected) END; IF status = Async.Ok THEN Rests(k, resource, side) END; See("  await", k, resource, side, status)
+RETURN status
+END Await;
+
+PROCEDURE Again(k: INTEGER; step: Async.Step): INTEGER;
+VAR status, time, expected, context: INTEGER;
+BEGIN
+  expected := Async.Invalid; status := Async.Invalid; time := Deadline(k); context := Context(k);
+  IF task[k].knows THEN
+    IF Alive(k) THEN expected := Expected(k, task[k].resource, task[k].side) ELSE expected := AsyncIO.Gone END
+  END;
+  status := AsyncIO.AwaitAgain(poller, tasks, step, time, context); (* 1.1 *)
+  IF (faults > 0) & (expected = AsyncIO.Busy) THEN expected := Expected(k, task[k].resource, task[k].side) END;
+  Judge(k, status, expected); IF status = Async.Ok THEN Rests(k, task[k].resource, task[k].side) END; See("  again", k, task[k].resource, task[k].side, status)
+RETURN status
+END Again;
+
+(* The task has its turn. *)
+PROCEDURE Act(k: INTEGER; step: Async.Step);
+VAR status: INTEGER; result: Async.Result;
+BEGIN
+  task[k].waits := FALSE; status := -1;
+  IF (step.outcome = Async.Succeeded) & (Random(10) < 7) & Alive(k) THEN Fake.Mark(task[k].resource, task[k].side, FALSE) END;
+  IF (task[k].knows OR (Random(8) = 0)) & (Random(100) < again) THEN status := Again(k, step)
+  ELSE
+    CASE Random(10) OF
+      0, 1, 2, 3, 4:
+      IF task[k].knows THEN status := Await(k, step, task[k].resource, task[k].side) ELSE status := Await(k, step, Random(resources), Random(2)) END
+    | 5, 6: status := Await(k, step, Random(resources), Random(2))
+    | 7: status := Async.Yield(tasks, step, Context(k))
+    | 8: status := AsyncIO.Sleep(poller, tasks, step, Random(10), Context(k))
+    | 9: ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(tasks, task[k].id, result) = Async.Ok); Spawn(k);
+      status := Async.Ok
+    END
+  END;
+  IF status # Async.Ok THEN ASSERT(AsyncIO.Sleep(poller, tasks, step, 1 + Random(3), Context(k)) = Async.Ok) END
+END Act;
+
+PROCEDURE Reopen;
+VAR k: INTEGER;
+BEGIN
+  FOR k := 0 TO many - 1 DO task[k].stopped := task[k].stopped OR Waiting(k); task[k].knows := FALSE END;
+  See("  close", AsyncIO.Close(poller, tasks), 0, 0, 0); ASSERT(AsyncIO.Open(poller) = Async.Ok)
+END Reopen;
+
+(* Something happens outside. *)
+PROCEDURE World;
+VAR r, k, status: INTEGER; result: Async.Result;
+BEGIN
+  r := Random(resources); k := Random(many);
+  CASE Random(20) OF
+    0, 1, 2, 3, 4, 5, 6: Fake.Mark(r, 0, Fake.id[r] # 0)
+  | 7, 8, 9: Fake.Mark(r, 1, (Fake.id[r] # 0) & (r MOD 4 # Listening))
+  | 10: Fake.Mark(r, Random(2), FALSE)
+  | 11: IF Fake.id[r] # 0 THEN Fake.Shut(handles[r]) END
+  | 12, 13: IF Fake.id[r] = 0 THEN Fake.Open(r, handles[r]) END
+  | 14, 15:
+    status := AsyncIO.Stop(poller, tasks, task[k].id); See("  stop", k, status, 0, 0);
+    IF status = Async.Ok THEN task[k].stopped := TRUE ELSIF Waiting(k) THEN Wrong("Stop said" + N(status), k) END
+  | 16: ASSERT(Async.Cancel(tasks, task[k].id) = Async.Ok); ASSERT(Async.Take(tasks, task[k].id, result) = Async.Ok); Spawn(k)
+  | 17: IF (r MOD 4 # Listening) & (Fake.id[r] # 0) & (Random(3) = 0) THEN Fake.HangUp(r) END
+  | 18: IF Fake.comes = 0 THEN Fake.Come(r, 1 + Random(30000000)) END
+  | 19:
+    IF closes & (Random(40) = 0) THEN Reopen
+    ELSIF foreign & Waiting(k) THEN ASSERT(Async.Resume(tasks, task[k].id, Async.Cancelled, 0) = Async.Ok); task[k].stopped := TRUE
+    END
+  END
+END World;
+
+PROCEDURE Note(VAR most: INTEGER; count: INTEGER); BEGIN IF count > most THEN most := count END END Note;
+
+(* What must hold for those that did not go on. *)
+PROCEDURE Check(status: INTEGER);
+VAR k: INTEGER;
+BEGIN
+  FOR k := 0 TO many - 1 DO
+    IF Waiting(k) THEN
+      IF task[k].wasReady THEN INC(task[k].hungry); Note(hungriest, task[k].hungry) ELSE task[k].hungry := 0 END;
+      IF ~Alive(k) THEN INC(task[k].late); Note(latest, task[k].late) END;
+      (* In another order than that of real systems, what was refused can always be named first. *)
+      IF (status = Async.Empty) & task[k].wasReady & ((faults = 0) OR (Fake.order = Fake.Fair)) THEN Wrong("Empty, although it is ready", k) END;
+      IF (status = Async.Empty) & (Fake.jitter = 0) & (task[k].deadline # AsyncIO.Never) & (task[k].deadline <= AsyncIO.Now()) THEN Wrong("Empty, although its time is over", k) END;
+      IF Fake.asleep & (Ready(k) OR ~Alive(k) OR (task[k].deadline # AsyncIO.Never)) THEN Wrong("asleep for ever", k) END
+    ELSIF task[k].waits & ~task[k].done THEN task[k].done := TRUE; task[k].wokeReady := task[k].wasReady OR Ready(k)
+    ELSIF Fake.asleep THEN Wrong("asleep, although it can go on", k)
+    END
+  END
+END Check;
+
+PROCEDURE Came(step: Async.Step);
+VAR k: INTEGER; early: BOOLEAN;
+BEGIN
+  k := 0; WHILE task[k].id # step.id DO INC(k) END;
+  See("step", k, step.context, step.outcome, step.value); See("  at", Fake.now, 0, 0, 0);
+  IF step.context # task[k].context THEN Wrong("another context", k) END;
+  IF task[k].waits THEN
+    early := (task[k].deadline = AsyncIO.Never) OR (task[k].deadline > Async.FirstTime + Fake.now);
+    IF task[k].stopped THEN IF step.outcome # Async.Cancelled THEN Wrong("not cancelled", k) END
+    ELSIF step.outcome = Async.Succeeded THEN IF ~task[k].wokeReady THEN Wrong("it goes on, but nothing is ready", k) END
+    ELSIF step.outcome # Async.Failed THEN Wrong("outcome" + N(step.outcome), k)
+    ELSIF step.value = AsyncIO.TimedOut THEN IF early THEN Wrong("too early", k) ELSIF task[k].wokeReady & task[k].wasReady & (faults = 0) THEN Wrong("TimedOut, although it was ready", k) END
+    ELSIF step.value = AsyncIO.Gone THEN IF Alive(k) THEN Wrong("Gone, but it is open", k) END
+    ELSIF (step.value # AsyncIO.Broken) OR (faults = 0) THEN Wrong("value" + N(step.value), k)
+    END
+  END;
+  Act(k, step)
+END Came;
+
+(* Program p: its order of events, its size and what can go wrong follow from its number. *)
+PROCEDURE Go(p: INTEGER);
+VAR i, k, limit, status, extra: INTEGER; step: Async.Step; result: Async.Result;
+BEGIN
+  program := p; seed := p * 7919 + 1; contexts := 0; sum := 0; hungriest := 0; latest := 0; extra := p DIV 40 MOD 4;
+  CASE p DIV 10 MOD 4 OF 0: many := 4; resources := 6 | 1: many := 8; resources := 10 | 2: many := 40; resources := 60 | 3: many := MaxTasks; resources := 240 END;
+  Fake.Start(p MOD 5, ODD(p DIV 5), ORD(extra = 2) * 300000, p + 1);
+  faults := ORD(extra = 1); closes := extra = 3; foreign := news & (extra = 0); again := 0; IF news THEN again := 5 + p * 37 MOD 90 END;
+  ASSERT(Async.Open(tasks, many) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  FOR i := 0 TO resources - 1 DO Fake.Open(i, handles[i]); Fake.Mark(i, 1, (Random(2) = 0) & (i MOD 4 # Listening)) END;
+  FOR k := 0 TO many - 1 DO Spawn(k) END;
+  IF faults > 0 THEN Fake.Refuse(Fake.Adds, 10, 0); IF news THEN Fake.Refuse(Fake.Changes, 10, 0); Fake.Refuse(Fake.Removes, 30, 0) END END;
+  FOR i := 1 TO Steps DO
+    WHILE Random(3) # 0 DO World END;
+    FOR k := 0 TO many - 1 DO task[k].wasReady := Waiting(k) & Ready(k) END;
+    CASE Random(4) OF 0, 1: limit := 0 | 2: limit := Random(5) | 3: limit := AsyncIO.Forever END;
+    Fake.Rest; status := AsyncIO.Next(poller, tasks, limit, step); Check(status); See("next", limit, status, ORD(Fake.asleep), 0);
+    IF status = Async.Ok THEN Came(step) ELSIF (status # Async.Empty) & ~Fake.asleep THEN Wrong("Next said" + N(status), 0) END
+  END;
+  FOR i := 0 TO 2 DO Fake.Refuse(i, 0, 0) END;
+  ASSERT(Async.Shutdown(tasks) = Async.Ok); See("close", AsyncIO.Close(poller, tasks), 0, 0, 0); WHILE Async.Drain(tasks, result) = Async.Ok DO END;
+  FOR i := 0 TO resources - 1 DO Fake.Shut(handles[i]) END;
+  (* One look checks 8 places at least, and there are never more places than tasks. *)
+  IF news & (faults = 0) THEN
+    IF (hungriest >= Between * Looks) OR (Fake.order = Fake.Fair) & (hungriest >= Between * 2) THEN Wrong("ready for so many calls of Next:" + N(hungriest), 0) END;
+    IF latest > Between * (many DIV 8 + 2) THEN Wrong("closed for so many calls of Next:" + N(latest), 0) END
+  END;
+  Say("program" + N(p) + ":" + N(sum)); IF tracing THEN Say("longest wait although ready, although closed, in calls of Next:" + N(hungriest) + N(latest)) END
+END Go;
+
+(* As many tasks wait as can be. Some are cancelled, and the new ones in their places find room at once. In 1.0.0 some of them heard Full, so that is not compared. *)
+PROCEDURE Fill;
+VAR i, k, status, full: INTEGER; step: Async.Step; result: Async.Result; stream: TCP.Stream;
+BEGIN
+  sum := 0; full := 0; seed := 1; contexts := 0; many := MaxTasks; Fake.Start(Fake.Fair, TRUE, 0, 1);
+  FOR i := 0 TO Fake.MaxResources - 1 DO Fake.Open(i, handles[i]) END;
+  ASSERT(Async.Open(tasks, many) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  FOR k := 0 TO many - 1 DO
+    Spawn(k); ASSERT(AsyncIO.Next(poller, tasks, 0, step) = Async.Ok); stream.handle := handles[k];
+    ASSERT(AsyncIO.AwaitRead(poller, tasks, step, stream, AsyncIO.Never, Context(k)) = Async.Ok)
+  END;
+  FOR i := 1 TO 300 DO
+    k := Random(many); ASSERT(Async.Cancel(tasks, task[k].id) = Async.Ok); ASSERT(Async.Take(tasks, task[k].id, result) = Async.Ok); Spawn(k);
+    ASSERT(AsyncIO.Next(poller, tasks, 0, step) = Async.Ok); stream.handle := handles[Random(Fake.MaxResources)];
+    status := AsyncIO.AwaitRead(poller, tasks, step, stream, AsyncIO.Never, Context(k)); IF status = Async.Full THEN INC(full) END;
+    IF status # Async.Ok THEN ASSERT(AsyncIO.Sleep(poller, tasks, step, 1000, Context(k)) = Async.Ok) END
+  END;
+  ASSERT(full = 0);   (* 1.1 *)
+  Say("program full:" + N(sum)); ASSERT(Async.Shutdown(tasks) = Async.Ok); ASSERT(AsyncIO.Close(poller, tasks) = Async.Ok);
+  WHILE Async.Drain(tasks, result) = Async.Ok DO END; FOR i := 0 TO Fake.MaxResources - 1 DO Fake.Shut(handles[i]) END
+END Fill;
+
+PROCEDURE main(): INTEGER;
+VAR mode, word: STRING; first, count, i, at: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, mode) = Process.Ok); news := mode = "again"; ASSERT(news OR (mode = "old"));
+  ASSERT(Process.Argument(1, word) = Process.Ok); ASSERT(Text.ParseInt(word, first, at) = 0);
+  ASSERT(Process.Argument(2, word) = Process.Ok); ASSERT(Text.ParseInt(word, count, at) = 0);
+  tracing := Process.Argument(3, word) = Process.Ok;
+  IF news THEN Cases.All END;   (* 1.1 *)
+  Fill; FOR i := first TO first + count - 1 DO Go(i) END
+RETURN ORD(bad > 0)
+END main;
+END Main.

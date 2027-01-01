@@ -1,0 +1,57 @@
+(* A small library that takes over a poller, as AsyncIO.Files does. It has a task of its own, which looks after a second process, and the tasks of the program
+   go on beside it. The program calls Next from here, and never sees the steps of that task. *)
+MODULE Lines;
+IMPORT Async, AsyncIO, H := Host.Workers;
+
+CONST End = 1; Again = 3;   (* what the host says: nothing will come any more; there is nothing now *)
+  Patience = 30000;       (* milliseconds *)
+
+VAR
+  key: AsyncIO.Key; own: Async.Step; child, output, input: H.Handle;
+  waits, said: BOOLEAN;  (* Does the task of the library wait for the pipe? Has the process said a whole line? *)
+  received*: INTEGER;    (* so many bytes came from the process *)
+
+(* Read once and wait again, so that a process that writes without end does not hold up the others. *)
+PROCEDURE Listen(VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime);
+VAR block: ARRAY 100 OF BYTE; rc, n, i: INTEGER;
+BEGIN
+  rc := H.ReadSome(output, block, 0, LEN(block), n); INC(received, n); FOR i := 0 TO n - 1 DO said := said OR (block[i] = 10) END;
+  waits := (rc = 0) OR (rc = Again);
+  IF waits THEN ASSERT(AsyncIO.AwaitReadable(poller, tasks, own, output, AsyncIO.Never, 0) = Async.Ok)
+  ELSE ASSERT(rc = End); ASSERT(Async.Suspend(tasks, own, 0) = Async.Ok)   (* The process has ended. The task rests until Close. *)
+  END
+END Listen;
+
+PROCEDURE Open*(VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; program, argument: STRING);
+BEGIN
+  ASSERT(AsyncIO.Reserve(poller, tasks, key) = Async.Ok); ASSERT(H.Spawn(child, output, input, program, argument) = 0);
+  ASSERT(Async.Spawn(tasks, 0, own.id) = Async.Ok)
+END Open;
+
+(* As AsyncIO.Next. The program needs the first line of the process, so Next waits for it, however late it comes. Then the wait is only for the library, and
+   it says so with `own`. When no other one is left, the answer is Idle. Without that, Next would wait for the silent process for ever. *)
+PROCEDURE Next*(VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; VAR step: Async.Step): INTEGER;
+VAR given: Async.Step; status: INTEGER; mine: BOOLEAN;
+BEGIN
+  REPEAT
+    status := AsyncIO.NextReserved(poller, tasks, key, AsyncIO.Forever, ORD(waits & said), given); mine := (status = Async.Ok) & (given.id = own.id);
+    IF mine THEN ASSERT(given.outcome # Async.Failed); own := given; waits := FALSE; Listen(poller, tasks) ELSIF status = Async.Ok THEN step := given END
+  UNTIL ~mine;
+  IF status = AsyncIO.Idle THEN status := Async.Empty END
+RETURN status
+END Next;
+
+(* End the process, and give the poller back. The end of its input ends the process, and its exit status says whether all was well. Nobody reads its output
+   any more, so that is closed too, or the process could wait for room for ever. One that goes on all the same is killed when Patience is over. *)
+PROCEDURE Close*(VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime);
+VAR rc, code, until: INTEGER; ended: Async.Result;
+BEGIN
+  ASSERT(Async.Cancel(tasks, own.id) = Async.Ok); ASSERT(Async.Take(tasks, own.id, ended) = Async.Ok);
+  ASSERT(H.Close(input) = 0); ASSERT(H.Close(output) = 0); until := AsyncIO.Later(Patience);
+  REPEAT
+    rc := H.Reap(child, code); IF (rc = Again) & (AsyncIO.Now() > until) THEN ASSERT(H.Kill(child) = 0) END
+  UNTIL rc # Again;
+  ASSERT((rc = 0) & (code = 0));
+  ASSERT(AsyncIO.Release(poller, tasks, key) = Async.Ok)
+END Close;
+END Lines.

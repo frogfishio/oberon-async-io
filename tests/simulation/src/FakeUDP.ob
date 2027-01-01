@@ -1,0 +1,17 @@
+(* What AsyncIO uses of Net.UDP, over Fake. *)
+MODULE FakeUDP;
+IMPORT Fake, S := Net.Status;
+TYPE Socket* = RECORD handle*: Fake.Handle END;
+
+PROCEDURE Watch*(VAR events: Fake.Handle; VAR socket: Socket; interest, token: INTEGER): INTEGER;
+RETURN S.FromHost(Fake.Add(events, socket.handle, interest, token))
+END Watch;
+
+PROCEDURE Modify*(VAR events: Fake.Handle; VAR socket: Socket; interest, token: INTEGER): INTEGER;
+RETURN S.FromHost(Fake.Modify(events, socket.handle, interest, token))
+END Modify;
+
+PROCEDURE Unwatch*(VAR events: Fake.Handle; VAR socket: Socket): INTEGER;
+RETURN S.FromHost(Fake.Remove(events, socket.handle))
+END Unwatch;
+END FakeUDP.

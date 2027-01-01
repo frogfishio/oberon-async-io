@@ -1,0 +1,186 @@
+(* A task waits for something. That wait ends: somebody else lets the task go on, or stops the wait, or its deadline comes, or the task is cancelled and another one
+   follows. Then the task waits for something else. Now the first thing happens after all. It must not end the second wait. All pairs of kinds are tried. *)
+MODULE Pairs;
+IMPORT Async, P := AsyncIO, Files := AsyncIO.Files, Cases, Fake, TCP := FakeTCP, UDP := FakeUDP, Workers := FakeWorkers, Text;
+CONST
+  Reads = 0; Writes = 1; Client = 2; Message = 3; Room = 4; Readable = 5; Writable = 6; Again = 7; Load = 8; Store = 9; Behind = 10;
+  Other = 11; Future = 12; Sleeper = 13;   (* These the library does not see. *)
+  Resumed = 0; Stopped = 1; Late = 2; Cancelled = 3;
+  Old = 1; New = 2;   (* contexts *)
+VAR files: Files.Helpers; cur: Async.Step; future, blocker: ARRAY 3 OF INTEGER;
+  one, two, end, pause: INTEGER; soon, over: BOOLEAN;   (* the pair that is tried *)
+
+PROCEDURE Next(VAR p: P.Poller; VAR t: Async.Runtime; VAR step: Async.Step): INTEGER;
+BEGIN Fake.Rest
+RETURN Files.Next(files, p, t, 0, step)
+END Next;
+
+PROCEDURE Quiet(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR step: Async.Step;
+BEGIN step.id := -5; ASSERT(Next(p, t, step) = Async.Empty); ASSERT(step.id = -5)
+END Quiet;
+
+PROCEDURE Comes(VAR p: P.Poller; VAR t: Async.Runtime; context, outcome, value: INTEGER);
+VAR step: Async.Step;
+BEGIN
+  ASSERT(Next(p, t, step) = Async.Ok); ASSERT(step.id = cur.id); ASSERT(step.context = context); ASSERT(step.outcome = outcome); ASSERT(step.value = value);
+  cur := step
+END Comes;
+
+PROCEDURE Start(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR step: Async.Step; task: INTEGER;
+BEGIN ASSERT(Async.Spawn(t, 0, task) = Async.Ok); ASSERT(Next(p, t, step) = Async.Ok); ASSERT(step.id = task); cur := step
+END Start;
+
+PROCEDURE Name(context: INTEGER): STRING;
+VAR name: STRING;
+BEGIN IF context = Old THEN name := "old" ELSE name := "newer" END
+RETURN name
+END Name;
+
+(* Another task writes to this file, and the helper is not ready with it, so the next job for it has to stand in line. *)
+PROCEDURE Block(VAR p: P.Poller; VAR t: Async.Runtime; context: INTEGER);
+BEGIN
+  Start(p, t); ASSERT(Files.Append(files, t, cur, "line " + Name(context), BYTES("x"::bytes), Files.Quick, P.Never, 7) = Async.Ok);
+  blocker[context] := cur.id; Quiet(p, t)
+END Block;
+
+(* The task waits. Whatever for, the old and the new wait are for two different things. *)
+PROCEDURE Wait(VAR p: P.Poller; VAR t: Async.Runtime; kind, context, deadline: INTEGER);
+VAR status, i: INTEGER; stream: TCP.Stream; listener: TCP.Listener; socket: UDP.Socket; handle: Fake.Handle;
+BEGIN
+  i := 5 * (context - 1); status := Async.Ok;
+  IF kind = Reads THEN stream := Cases.streams[i]; status := P.AwaitRead(p, t, cur, stream, deadline, context)
+  ELSIF kind = Writes THEN stream := Cases.streams[i]; status := P.AwaitWrite(p, t, cur, stream, deadline, context)
+  ELSIF kind = Client THEN
+    IF context = Old THEN listener := Cases.listener ELSE listener := Cases.second END; status := P.AwaitClient(p, t, cur, listener, deadline, context)
+  ELSIF (kind = Message) OR (kind = Room) THEN
+    socket.handle := Cases.streams[i + 1].handle;
+    IF kind = Message THEN status := P.AwaitMessage(p, t, cur, socket, deadline, context) ELSE status := P.AwaitRoom(p, t, cur, socket, deadline, context) END
+  ELSIF (kind = Readable) OR (kind = Writable) THEN
+    handle := Cases.streams[i + 2].handle;
+    IF kind = Readable THEN status := P.AwaitReadable(p, t, cur, handle, deadline, context) ELSE status := P.AwaitWritable(p, t, cur, handle, deadline, context) END
+  ELSIF kind = Again THEN   (* A first wait for the same is served. *)
+    handle := Cases.streams[i + 3].handle; ASSERT(P.AwaitReadable(p, t, cur, handle, P.Never, 9) = Async.Ok); Fake.Mark(i + 3, 0, TRUE);
+    Comes(p, t, 9, Async.Succeeded, 0); Fake.Mark(i + 3, 0, FALSE); status := P.AwaitAgain(p, t, cur, deadline, context)
+  ELSIF kind = Load THEN status := Files.ReadAll(files, t, cur, Name(context), 100, deadline, context)
+  ELSIF kind = Store THEN status := Files.Append(files, t, cur, Name(context), BYTES("abc"::bytes), Files.Quick, deadline, context)
+  ELSIF kind = Behind THEN status := Files.ReadAll(files, t, cur, "line " + Name(context), 100, deadline, context)
+  ELSIF kind = Other THEN status := Async.Suspend(t, cur, context)
+  ELSIF kind = Future THEN ASSERT(Async.Start(t, future[context]) = Async.Ok); status := Async.Await(t, cur, future[context], context)
+  ELSE status := P.Sleep(p, t, cur, 1000, context)
+  END;
+  ASSERT(status = Async.Ok)
+END Wait;
+
+(* What the task waited for, or waits for, happens. *)
+PROCEDURE Happen(VAR p: P.Poller; VAR t: Async.Runtime; kind, context: INTEGER);
+VAR i, status: INTEGER; step: Async.Step; ended: Async.Result;
+BEGIN
+  i := 5 * (context - 1);
+  IF kind = Reads THEN Fake.Mark(i, 0, TRUE) ELSIF kind = Writes THEN Fake.Mark(i, 1, TRUE)
+  ELSIF kind = Client THEN Fake.Mark(Cases.Count + context - 1, 0, TRUE)
+  ELSIF kind = Message THEN Fake.Mark(i + 1, 0, TRUE) ELSIF kind = Room THEN Fake.Mark(i + 1, 1, TRUE)
+  ELSIF kind = Readable THEN Fake.Mark(i + 2, 0, TRUE) ELSIF kind = Writable THEN Fake.Mark(i + 2, 1, TRUE)
+  ELSIF kind = Again THEN Fake.Mark(i + 3, 0, TRUE)
+  ELSIF kind <= Store THEN Workers.Let(Name(context))
+  ELSIF kind = Behind THEN   (* The other task is served, and then a helper takes the next one in the line. *)
+    Workers.Let("line " + Name(context)); ASSERT(Next(p, t, step) = Async.Ok); ASSERT(step.id = blocker[context]); ASSERT(step.value = 1);
+    ASSERT(Async.Complete(t, step, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(t, step.id, ended) = Async.Ok); Quiet(p, t); Workers.Let("line " + Name(context))
+  ELSIF kind = Other THEN ASSERT(Async.Resume(t, cur.id, Async.Succeeded, 9) = Async.Ok)
+  ELSIF kind = Future THEN ASSERT(Async.Resolve(t, future[context], Async.Succeeded, 9) = Async.Ok)
+  ELSE Fake.Pass(1000)
+  END
+END Happen;
+
+(* The value of the step when it happens in time. *)
+PROCEDURE Value(kind, context: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  IF kind = Load THEN value := LEN(Name(context)) ELSIF kind = Store THEN value := 3 ELSIF kind = Behind THEN value := 5 + LEN(Name(context))
+  ELSIF (kind = Other) OR (kind = Future) THEN value := 9
+  END
+RETURN value
+END Value;
+
+PROCEDURE Uncertain(kind: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN IF kind = Store THEN value := Files.Uncertain ELSE value := 0 END
+RETURN value
+END Uncertain;
+
+PROCEDURE Uses(kind: INTEGER): INTEGER; RETURN ORD((kind >= Load) & (kind <= Behind)) END Uses;   (* helpers *)
+
+(* `between`: 0: the second wait follows at once. 1: the task sleeps first. 2: it lets others go on first. `early`: the first thing happens before the second
+   wait begins. `late`: the second wait ends by its deadline. *)
+PROCEDURE Pair(VAR p: P.Poller; VAR t: Async.Runtime; old, new, way, between: INTEGER; early, late: BOOLEAN);
+VAR deadline, status, helpers: INTEGER; result: Files.Result; ended: Async.Result; name: STRING; at: INTEGER;
+BEGIN
+  early := early & (old # Behind); Workers.Role(Workers.Held); ASSERT(~Files.Serve()); 
+  helpers := Uses(old) + Uses(new); IF helpers = 0 THEN helpers := 1 END; ASSERT(Files.OpenWith(files, p, t, helpers, Workers.Program) = Async.Ok);
+  IF old = Behind THEN Block(p, t, Old) END; IF new = Behind THEN Block(p, t, New) END; Start(p, t);
+  deadline := P.Never; IF (way = Late) OR (way = Resumed) THEN deadline := P.Later(50) END;
+  Wait(p, t, old, Old, deadline); Quiet(p, t);
+
+  IF way = Resumed THEN
+    ASSERT(Async.Resume(t, cur.id, Async.Succeeded, 77) = Async.Ok); IF early & (old # Other) THEN Happen(p, t, old, Old) END; Comes(p, t, Old, Async.Succeeded, 77)
+  ELSIF way = Stopped THEN
+    IF old < Load THEN status := P.Stop(p, t, cur.id) ELSIF old < Other THEN status := Files.Stop(files, t, cur.id)
+    ELSE status := Async.Resume(t, cur.id, Async.Cancelled, 0)
+    END;
+    ASSERT(status = Async.Ok); Comes(p, t, Old, Async.Cancelled, Uncertain(old))
+  ELSIF way = Late THEN
+    Fake.Pass(60); IF old = Store THEN status := Files.Uncertain ELSE status := P.TimedOut END; Comes(p, t, Old, Async.Failed, status)
+  ELSE ASSERT(Async.Cancel(t, cur.id) = Async.Ok); ASSERT(Async.Take(t, cur.id, ended) = Async.Ok); Start(p, t)
+  END;
+
+  IF early & (old # Other) & (way # Resumed) THEN Happen(p, t, old, Old) END;
+  IF between = 1 THEN ASSERT(P.Sleep(p, t, cur, 1, 8) = Async.Ok); Quiet(p, t); Fake.Pass(1); Comes(p, t, 8, 0, 0)
+  ELSIF between = 2 THEN ASSERT(Async.Yield(t, cur, 8) = Async.Ok); Comes(p, t, 8, 0, 0)
+  END;
+  Wait(p, t, new, New, P.Later(500)); Quiet(p, t); IF ~early & (old # Other) THEN Happen(p, t, old, Old) END; Quiet(p, t);
+  Fake.Pass(60); Quiet(p, t); Quiet(p, t);
+
+  IF late & (new < Other) THEN
+    Fake.Pass(500); IF new = Store THEN status := Files.Uncertain ELSE status := P.TimedOut END; Comes(p, t, New, Async.Failed, status)
+  ELSE
+    Happen(p, t, new, New); IF new = Sleeper THEN status := 0 ELSE status := Async.Succeeded END; Comes(p, t, New, status, Value(new, New));
+    IF (new < Load) OR (new > Behind) THEN ASSERT(Files.Take(files, cur, result) = Async.Empty)
+    ELSE
+      ASSERT(Files.Take(files, cur, result) = Async.Ok); ASSERT(Text.Decode(result.data, name, at) = 0);
+      IF new = Store THEN ASSERT(name = "") ELSIF new = Load THEN ASSERT(name = "newer") ELSE ASSERT(name = "line newer") END
+    END
+  END;
+  ASSERT(Async.Complete(t, cur, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(t, cur.id, ended) = Async.Ok); ASSERT(Files.Close(files, p, t, 0) = Async.Ok)
+END Pair;
+
+
+
+PROCEDURE This(VAR p: P.Poller; VAR t: Async.Runtime); BEGIN Pair(p, t, one, two, end, pause, soon, over) END This;
+
+PROCEDURE All(way: INTEGER);
+VAR last: INTEGER;
+BEGIN
+  end := way; IF way = Late THEN last := Behind ELSE last := Other END;
+  FOR one := Reads TO last DO
+    FOR two := Reads TO Sleeper DO
+      FOR pause := 0 TO 2 DO
+        soon := FALSE; REPEAT over := FALSE; REPEAT Cases.Begin; Cases.Do(This); Cases.Finish; over := ~over UNTIL ~over; soon := ~soon UNTIL ~soon
+      END
+    END
+  END
+END All;
+
+PROCEDURE Run*(name: STRING): BOOLEAN;
+VAR known: BOOLEAN;
+BEGIN
+  known := TRUE;
+  IF name = "all pairs of waits, resumed by somebody" THEN All(Resumed)
+  ELSIF name = "all pairs of waits, stopped" THEN All(Stopped)
+  ELSIF name = "all pairs of waits, deadline over" THEN All(Late)
+  ELSIF name = "all pairs of waits, cancelled" THEN All(Cancelled)
+  ELSE known := FALSE
+  END
+RETURN known
+END Run;
+END Pairs.

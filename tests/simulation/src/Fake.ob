@@ -1,0 +1,279 @@
+(* Stands in for Host.Events and the clock, so a test decides what is ready, in which order it is named, what time it is and what is refused. Nothing
+   here opens a socket. The runner puts it into a copy of the library; see ../check.capt. Statuses are those of the host: 0 done, 3 nothing ready,
+   5 closed, 6 refused by the system, 7 in the set already, or not in it. *)
+MODULE Fake;
+CONST
+  MaxResources* = 256; MaxSets* = 4; MaxEntries = 2 * MaxResources; Millisecond = 1000000; NoLimit = 2147483647;
+  (* The order in which ready resources are named. Fair: the one just named goes behind the others, as systems do. Fixed: always the one that was put
+     in first. Newest: the one that was put in last. Any: by chance. Sticky: the one just named again. *)
+  Fair* = 0; Fixed* = 1; Newest* = 2; Any* = 3; Sticky* = 4;
+  (* What can be refused. *)
+  Adds* = 0; Changes* = 1; Removes* = 2;
+TYPE
+  Handle* = RECORD id*: INTEGER END;   (* 0: closed; the remainder is the number of the resource *)
+  Entry = RECORD resource, interest, key: INTEGER END;
+  Set = RECORD id, count: INTEGER; entries: ARRAY MaxEntries OF Entry END;
+VAR
+  now*, order*, jitter*: INTEGER; split*: BOOLEAN;   (* split: an event tells one side, as on macOS; otherwise both, as on Linux *)
+  id*: ARRAY MaxResources OF INTEGER; ready*: ARRAY MaxResources, 2 OF BOOLEAN; hung*: ARRAY MaxResources OF BOOLEAN;
+  percent*, next*: ARRAY 3 OF INTEGER;   (* how many of a hundred calls are refused, by chance, and how many of the next ones, for certain *)
+  waits*, changes*: INTEGER;             (* how often Wait was called, and how often a set was changed *)
+  asleep*: BOOLEAN;                      (* Wait was told to wait without an end, and nothing will ever happen *)
+  comes*, comingResource, comingSide: INTEGER;   (* when something will become ready by itself, 0: never *)
+  sets: ARRAY MaxSets OF Set; issued, seed: INTEGER;
+
+PROCEDURE Random(below: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 4096 MOD below
+END Random;
+
+(* A new world. All sets must be closed. *)
+PROCEDURE Start*(newOrder: INTEGER; newSplit: BOOLEAN; newJitter, newSeed: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  order := newOrder; split := newSplit; jitter := newJitter; seed := newSeed; now := 0; comes := 0; waits := 0; changes := 0; asleep := FALSE;
+  FOR i := 0 TO 2 DO percent[i] := 0; next[i] := 0 END; FOR i := 0 TO MaxResources - 1 DO id[i] := 0 END;
+  FOR i := 0 TO MaxSets - 1 DO ASSERT(sets[i].id = 0) END
+END Start;
+
+PROCEDURE Refuse*(kind, newPercent, newNext: INTEGER);
+BEGIN percent[kind] := newPercent; next[kind] := newNext
+END Refuse;
+
+PROCEDURE Monotonic*(): INTEGER;
+BEGIN IF jitter > 0 THEN INC(now, Random(1000) * jitter DIV 1000) END
+RETURN now
+END Monotonic;
+
+PROCEDURE Pass*(milliseconds: INTEGER); BEGIN INC(now, milliseconds * Millisecond) END Pass;
+(* From now on some time passes, less than this, whenever the clock is read. *)
+PROCEDURE Hurry*(most: INTEGER); BEGIN jitter := most END Hurry;
+
+(* ---- Resources ---- *)
+
+PROCEDURE Open*(resource: INTEGER; VAR handle: Handle);
+BEGIN
+  INC(issued); id[resource] := issued * MaxResources + resource; handle.id := id[resource];
+  ready[resource, 0] := FALSE; ready[resource, 1] := FALSE; hung[resource] := FALSE
+END Open;
+
+PROCEDURE Alive*(VAR handle: Handle): BOOLEAN;
+RETURN (handle.id # 0) & (id[handle.id MOD MaxResources] = handle.id)
+END Alive;
+
+PROCEDURE Cut(set, i: INTEGER);
+BEGIN DEC(sets[set].count); WHILE i < sets[set].count DO sets[set].entries[i] := sets[set].entries[i + 1]; INC(i) END
+END Cut;
+
+PROCEDURE Find(set, resource: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < sets[set].count) & (sets[set].entries[i].resource # resource) DO INC(i) END;
+  IF i = sets[set].count THEN i := -1 END
+RETURN i
+END Find;
+
+PROCEDURE Purge(set, resource: INTEGER);
+BEGIN WHILE Find(set, resource) >= 0 DO Cut(set, Find(set, resource)) END
+END Purge;
+
+(* A closed resource leaves all sets, and no event tells it. *)
+PROCEDURE Shut*(VAR handle: Handle);
+VAR set: INTEGER;
+BEGIN
+  IF Alive(handle) THEN FOR set := 0 TO MaxSets - 1 DO Purge(set, handle.id MOD MaxResources) END; id[handle.id MOD MaxResources] := 0 END;
+  handle.id := 0
+END Shut;
+
+PROCEDURE Flags(entry: Entry): INTEGER;
+VAR flags: INTEGER;
+BEGIN
+  flags := 0;
+  IF ODD(entry.interest) & ready[entry.resource, 0] THEN INC(flags) END;
+  IF (entry.interest >= 2) & ready[entry.resource, 1] THEN INC(flags, 2) END;
+  IF hung[entry.resource] THEN flags := 8 + flags END
+RETURN flags
+END Flags;
+
+PROCEDURE ToEnd(set, i: INTEGER);
+VAR entry: Entry;
+BEGIN entry := sets[set].entries[i]; Cut(set, i); sets[set].entries[sets[set].count] := entry; INC(sets[set].count)
+END ToEnd;
+
+(* What becomes ready goes behind what is ready already. *)
+PROCEDURE Mark*(resource, side: INTEGER; is: BOOLEAN);
+VAR set, i, left: INTEGER;
+BEGIN
+  IF is & ~ready[resource, side] & (order = Fair) THEN
+    FOR set := 0 TO MaxSets - 1 DO
+      i := 0;
+      FOR left := sets[set].count - 1 TO 0 BY -1 DO
+        IF (sets[set].entries[i].resource = resource) & ODD(sets[set].entries[i].interest DIV (side + 1)) & (Flags(sets[set].entries[i]) = 0) THEN
+          ToEnd(set, i)
+        ELSE INC(i)
+        END
+      END
+    END
+  END;
+  ready[resource, side] := is
+END Mark;
+
+PROCEDURE HangUp*(resource: INTEGER);
+BEGIN Mark(resource, 0, TRUE); Mark(resource, 1, TRUE); hung[resource] := TRUE
+END HangUp;
+
+(* The resource will become ready to read by itself, so much later. *)
+PROCEDURE Come*(resource, delay: INTEGER);
+BEGIN comingResource := resource; comingSide := 0; comes := now + delay
+END Come;
+
+PROCEDURE Arrive;
+BEGIN
+  IF (comes > 0) & (comes <= now) THEN
+    IF id[comingResource] # 0 THEN Mark(comingResource, comingSide, TRUE) END;
+    comes := 0
+  END
+END Arrive;
+
+(* ---- Host.Events ---- *)
+
+PROCEDURE Refused(kind: INTEGER): BOOLEAN;
+VAR is: BOOLEAN;
+BEGIN
+  is := FALSE;
+  IF next[kind] > 0 THEN DEC(next[kind]); is := TRUE ELSIF percent[kind] > 0 THEN is := Random(100) < percent[kind] END
+RETURN is
+END Refused;
+
+PROCEDURE Put(set, resource, interest, key: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  IF split & (interest = 3) THEN Put(set, resource, 1, key); Put(set, resource, 2, key)
+  ELSE
+    i := sets[set].count; INC(sets[set].count);
+    IF order = Newest THEN WHILE i > 0 DO sets[set].entries[i] := sets[set].entries[i - 1]; DEC(i) END END;
+    sets[set].entries[i].resource := resource; sets[set].entries[i].interest := interest; sets[set].entries[i].key := key
+  END
+END Put;
+
+PROCEDURE Index(VAR set: Handle): INTEGER;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE sets[i].id # set.id DO INC(i) END
+RETURN i
+END Index;
+
+(* The system has only MaxSets of them. *)
+PROCEDURE Create*(VAR set: Handle): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := 0; status := 6; WHILE (i < MaxSets) & (sets[i].id # 0) DO INC(i) END;
+  IF i < MaxSets THEN INC(issued); sets[i].id := issued; sets[i].count := 0; set.id := issued; status := 0 END
+RETURN status
+END Create;
+
+PROCEDURE Close*(VAR set: Handle): INTEGER;
+BEGIN sets[Index(set)].id := 0; set.id := 0
+RETURN 0
+END Close;
+
+(* For what is this resource watched, in whatever set? *)
+PROCEDURE Watched*(resource: INTEGER): INTEGER;
+VAR set, i, interest: INTEGER;
+BEGIN
+  interest := 0;
+  FOR set := 0 TO MaxSets - 1 DO
+    FOR i := 0 TO sets[set].count - 1 DO
+      IF (sets[set].id # 0) & (sets[set].entries[i].resource = resource) THEN INC(interest, sets[set].entries[i].interest) END
+    END
+  END
+RETURN interest
+END Watched;
+
+PROCEDURE Add*(VAR set, handle: Handle; interest, key: INTEGER): INTEGER;
+VAR status, s: INTEGER;
+BEGIN
+  s := Index(set);
+  IF ~Alive(handle) THEN status := 5
+  ELSIF Find(s, handle.id MOD MaxResources) >= 0 THEN status := 7
+  ELSIF Refused(Adds) THEN status := 6
+  ELSE Put(s, handle.id MOD MaxResources, interest, key); INC(changes); status := 0
+  END
+RETURN status
+END Add;
+
+PROCEDURE Modify*(VAR set, handle: Handle; interest, key: INTEGER): INTEGER;
+VAR status, s, i, resource, missing: INTEGER; before: Entry;
+BEGIN
+  s := Index(set); resource := handle.id MOD MaxResources;
+  IF ~Alive(handle) THEN status := 5
+  ELSIF Find(s, resource) < 0 THEN status := 7
+  ELSIF Refused(Changes) THEN status := 6
+  ELSE
+    INC(changes); status := 0;
+    IF ~split THEN
+      i := Find(s, resource); before := sets[s].entries[i]; sets[s].entries[i].interest := interest; sets[s].entries[i].key := key;
+      IF (Flags(before) = 0) & (Flags(sets[s].entries[i]) # 0) & (order = Fair) THEN ToEnd(s, i) END
+    ELSE
+      missing := interest; i := 0;
+      WHILE i < sets[s].count DO
+        IF sets[s].entries[i].resource # resource THEN INC(i)
+        ELSIF ODD(interest DIV sets[s].entries[i].interest) THEN DEC(missing, sets[s].entries[i].interest); sets[s].entries[i].key := key; INC(i)
+        ELSE Cut(s, i)
+        END
+      END;
+      IF missing > 0 THEN Put(s, resource, missing, key) END
+    END
+  END
+RETURN status
+END Modify;
+
+PROCEDURE Remove*(VAR set, handle: Handle): INTEGER;
+VAR status, s: INTEGER;
+BEGIN
+  s := Index(set);
+  IF ~Alive(handle) THEN status := 5
+  ELSIF Find(s, handle.id MOD MaxResources) < 0 THEN status := 7
+  ELSIF Refused(Removes) THEN status := 6
+  ELSE Purge(s, handle.id MOD MaxResources); INC(changes); status := 0
+  END
+RETURN status
+END Remove;
+
+PROCEDURE Pick(set: INTEGER; VAR key, flags: INTEGER): BOOLEAN;
+VAR i, found, seen: INTEGER; entry: Entry;
+BEGIN
+  found := -1; seen := 0;
+  FOR i := 0 TO sets[set].count - 1 DO
+    IF Flags(sets[set].entries[i]) # 0 THEN
+      INC(seen); IF (found < 0) OR (order = Any) & (Random(seen) = 0) THEN found := i END
+    END
+  END;
+  IF found >= 0 THEN
+    entry := sets[set].entries[found]; key := entry.key; flags := Flags(entry);
+    IF order = Fair THEN ToEnd(set, found)
+    ELSIF order = Sticky THEN FOR i := found TO 1 BY -1 DO sets[set].entries[i] := sets[set].entries[i - 1] END; sets[set].entries[0] := entry
+    END
+  END
+RETURN found >= 0
+END Pick;
+
+(* A program that asks again and again without an end is caught here. *)
+PROCEDURE Wait*(VAR set: Handle; milliseconds: INTEGER; VAR key, flags: INTEGER): INTEGER;
+VAR status, s: INTEGER;
+BEGIN
+  INC(waits); ASSERT(waits < 20000); s := Index(set); status := 0; Arrive;
+  IF ~Pick(s, key, flags) THEN
+    status := 3;
+    IF milliseconds > 0 THEN
+      IF (comes > 0) & (comes <= now + milliseconds * Millisecond) THEN now := comes; Arrive; IF Pick(s, key, flags) THEN status := 0 END
+      ELSIF milliseconds = NoLimit THEN asleep := TRUE; status := 6
+      ELSE Pass(milliseconds)
+      END
+    END
+  END
+RETURN status
+END Wait;
+
+(* Before each call of Next. *)
+PROCEDURE Rest*; BEGIN waits := 0; asleep := FALSE END Rest;
+END Fake.

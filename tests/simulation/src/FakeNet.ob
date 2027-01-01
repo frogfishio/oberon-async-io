@@ -1,0 +1,14 @@
+(* What AsyncIO asks Host.Net and Host.UDP about a handle: whether it can be written to. Each one here can. *)
+MODULE FakeNet;
+IMPORT Fake;
+
+PROCEDURE WriteSome*(VAR handle: Fake.Handle; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+BEGIN ASSERT(count = 0); n := 0
+RETURN 0
+END WriteSome;
+
+PROCEDURE Port*(VAR handle: Fake.Handle; VAR port: INTEGER): INTEGER;
+BEGIN port := 0
+RETURN 8
+END Port;
+END FakeNet.

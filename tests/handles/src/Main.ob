@@ -1,0 +1,128 @@
+(* Waits for UDP sockets on 127.0.0.1, as handles of the host and as sockets of Net.UDP, and for connections as handles of the host. tests/pipes has the others.
+   Every wait has a limit, so a mistake ends the test and does not hang it. *)
+MODULE Main;
+IMPORT Async, AsyncIO, IO, IP := Net.IP, UDP := Net.UDP, E := Host.Events, U := Host.UDP, N := Host.Net, Text;
+
+CONST Second = 1000; Ok = 0; Pending = 3; Failed = 6;   (* what the host says *)
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; step: Async.Step;
+
+PROCEDURE Start(context: INTEGER; VAR out: Async.Step);
+VAR task: INTEGER;
+BEGIN
+  ASSERT(Async.Spawn(tasks, context, task) = Async.Ok); ASSERT(AsyncIO.Next(poller, tasks, 0, out) = Async.Ok);
+  ASSERT((out.id = task) & (out.context = context))
+END Start;
+
+PROCEDURE Done(ended: Async.Step);
+VAR result: Async.Result;
+BEGIN ASSERT(Async.Complete(tasks, ended, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(tasks, ended.id, result) = Async.Ok)
+END Done;
+
+PROCEDURE Quiet;
+BEGIN ASSERT(AsyncIO.Next(poller, tasks, 0, step) = Async.Empty)
+END Quiet;
+
+PROCEDURE Expect(VAR task: Async.Step; context, outcome, value: INTEGER);
+BEGIN
+  ASSERT(AsyncIO.Next(poller, tasks, 5 * Second, step) = Async.Ok);
+  ASSERT((step.id = task.id) & (step.context = context)); ASSERT(step.outcome = outcome); ASSERT(step.value = value); task := step
+END Expect;
+
+(* Two sockets that send messages to each other, with a reader and a writer on one of them. *)
+PROCEDURE Messages;
+VAR a, b: E.Handle; here, from: ARRAY 16 OF BYTE; x, y, n, port: INTEGER; reader, writer: Async.Step; some: ARRAY 4 OF BYTE;
+BEGIN
+  here[0] := 127; here[3] := 1; ASSERT(U.Bind(a, 4, here, 0) = Ok); ASSERT(U.Bind(b, 4, here, 0) = Ok);
+  ASSERT(U.Port(a, x) = Ok); ASSERT(U.Port(b, y) = Ok);
+  Start(1, reader); ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, a, AsyncIO.Never, 2) = Async.Ok); Quiet;
+  Start(1, writer); ASSERT(AsyncIO.AwaitWritable(poller, tasks, writer, a, AsyncIO.Never, 3) = Async.Ok); Expect(writer, 3, Async.Succeeded, 0);
+  some[0] := 5; ASSERT(U.SendTo(a, here, y, some, 0, 1) = Ok);
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, writer, b, AsyncIO.Later(5000), 4) = Async.Ok); Expect(writer, 4, Async.Succeeded, 0);
+  ASSERT(U.ReceiveFrom(b, some, 1, 3, from, port, n) = Ok); ASSERT((n = 1) & (some[1] = 5) & (port = x));
+  Done(writer); ASSERT(U.SendTo(b, here, x, some, 0, 0) = Ok);   (* an empty message is one too *)
+  Expect(reader, 2, Async.Succeeded, 0); ASSERT(U.ReceiveFrom(a, some, 0, 4, from, port, n) = Ok); ASSERT((n = 0) & (port = y));
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, a, AsyncIO.Never, 5) = Async.Ok); Quiet;
+  ASSERT(U.Close(a) = Ok); Expect(reader, 5, Async.Failed, AsyncIO.Gone); Done(reader); ASSERT(U.Close(b) = Ok); Quiet
+END Messages;
+
+(* Two sockets of Net.UDP: a message waits, an answer comes, no answer comes, and one is closed while a task waits. *)
+PROCEDURE Talk;
+VAR a, b, copy, never: UDP.Socket; here, x, y, from: IP.Endpoint; asker, server, other: Async.Step; some: ARRAY 8 OF BYTE; n, count: INTEGER;
+
+  PROCEDURE Bind(VAR socket: UDP.Socket; VAR at: IP.Endpoint);
+  VAR ip: IP.Address; port: INTEGER;
+  BEGIN
+    ASSERT(UDP.Bind(socket, here) = IO.Ok); ASSERT(UDP.Port(socket, port) = IO.Ok); IP.EndpointAddress(here, ip); ASSERT(IP.MakeEndpoint(ip, port, at))
+  END Bind;
+
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); Bind(a, x); Bind(b, y); copy := b;
+  Start(1, server); ASSERT(AsyncIO.AwaitAgain(poller, tasks, server, AsyncIO.Never, 2) = Async.Invalid);   (* It has not waited yet. *)
+  ASSERT(AsyncIO.AwaitMessage(poller, tasks, server, b, AsyncIO.Never, 2) = Async.Ok); Quiet;
+  Start(1, other); ASSERT(AsyncIO.AwaitMessage(poller, tasks, other, copy, AsyncIO.Never, 9) = AsyncIO.Busy);   (* a second reader *)
+  ASSERT(AsyncIO.AwaitMessage(poller, tasks, other, never, AsyncIO.Never, 9) = AsyncIO.Gone);
+  ASSERT(AsyncIO.AwaitMessage(poller, tasks, other, a, 500, 9) = Async.Invalid);   (* milliseconds instead of a time *)
+  ASSERT(AsyncIO.AwaitRoom(poller, tasks, other, copy, AsyncIO.Never, 3) = Async.Ok); Expect(other, 3, Async.Succeeded, 0); Done(other);   (* room *)
+  Quiet; ASSERT(Async.Status(tasks, server.id) = Async.Waiting);
+  Start(1, asker); some[0] := 1; ASSERT(UDP.SendTo(a, y, some, 0, 1) = IO.Ok); some[0] := 2; ASSERT(UDP.SendTo(a, y, some, 0, 1) = IO.Ok);
+  ASSERT(AsyncIO.AwaitMessage(poller, tasks, asker, a, AsyncIO.Later(5000), 4) = Async.Ok);
+  (* However often the poller looks whether the socket is closed, both messages are there, in order. *)
+  Expect(server, 2, Async.Succeeded, 0);
+  FOR n := 1 TO 2 DO
+    ASSERT(AsyncIO.AwaitAgain(poller, tasks, server, AsyncIO.Later(5000), 10 + n) = Async.Ok); Expect(server, 10 + n, Async.Succeeded, 0);
+    ASSERT(UDP.ReceiveFrom(b, some, 0, 8, from, count) = IO.Ok); ASSERT((count = 1) & (some[0] = n)); ASSERT(IP.FormatEndpoint(from) = IP.FormatEndpoint(x))
+  END;
+  ASSERT(UDP.ReceiveFrom(b, some, 0, 8, from, count) = IO.WouldBlock);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, server, AsyncIO.Never, 5) = Async.Ok);
+  ASSERT(UDP.SendTo(b, x, some, 0, 0) = IO.Ok); Expect(asker, 4, Async.Succeeded, 0);   (* an empty message is one too *)
+  ASSERT(UDP.ReceiveFrom(a, some, 0, 8, from, count) = IO.Ok); ASSERT((count = 0) & (IP.FormatEndpoint(from) = IP.FormatEndpoint(y)));
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, asker, AsyncIO.Later(5), 6) = Async.Ok); Expect(asker, 6, Async.Failed, AsyncIO.TimedOut);   (* no answer *)
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, asker, AsyncIO.Never, 7) = Async.Ok); ASSERT(AsyncIO.Stop(poller, tasks, asker.id) = Async.Ok);
+  Expect(asker, 7, Async.Cancelled, 0); ASSERT(AsyncIO.AwaitAgain(poller, tasks, asker, AsyncIO.Never, 8) = Async.Ok);
+  ASSERT(UDP.Close(a) = IO.Ok); Expect(asker, 8, Async.Failed, AsyncIO.Gone);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, asker, AsyncIO.Never, 8) = AsyncIO.Gone); Done(asker);
+  ASSERT(UDP.Close(b) = IO.Ok); Expect(server, 5, Async.Failed, AsyncIO.Gone); Done(server); Quiet
+END Talk;
+
+(* Two connections that Host.Net begins: one that comes to stand, and one to a port where nobody listens any more. The task waits until it can write, and only
+   then calls Finish, which still has the answer. The system can also say at once that the first one stands, or that the second one failed. *)
+PROCEDURE Connections;
+VAR listener, stream, server: E.Handle; port, status, n: INTEGER; caller, other: Async.Step; address: STRING; some: ARRAY 2 OF BYTE;
+
+  PROCEDURE Finished(): INTEGER;
+  VAR tries: INTEGER;
+  BEGIN
+    IF status = Pending THEN
+      REPEAT
+        ASSERT(tries < 10); INC(tries);
+        ASSERT(AsyncIO.AwaitWritable(poller, tasks, caller, stream, AsyncIO.Later(5000), 2) = Async.Ok); Expect(caller, 2, Async.Succeeded, 0);
+        status := N.Finish(stream)
+      UNTIL status # Pending
+    END
+  RETURN status
+  END Finished;
+BEGIN
+  ASSERT(N.Listen(listener, "127.0.0.1:0", 4) = Ok); ASSERT(N.Port(listener, port) = Ok); address := "127.0.0.1:" + Text.FromInt(port);
+  Start(1, other); ASSERT(AsyncIO.AwaitWritable(poller, tasks, other, listener, AsyncIO.Never, 9) = AsyncIO.Broken);   (* It listens. *)
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, other, listener, AsyncIO.Later(5000), 3) = Async.Ok);
+  status := N.Connect(stream, address); ASSERT((status = Ok) OR (status = Pending));
+  Expect(other, 3, Async.Succeeded, 0); ASSERT(N.Accept(server, listener) = Ok); Done(other); ASSERT(N.Close(listener) = Ok); Start(1, caller);
+  ASSERT(Finished() = Ok); some[0] := 7;
+  ASSERT(AsyncIO.AwaitWritable(poller, tasks, caller, stream, AsyncIO.Later(5000), 4) = Async.Ok); Expect(caller, 4, Async.Succeeded, 0);
+  ASSERT(N.WriteSome(stream, some, 0, 1, n) = Ok); ASSERT(n = 1);
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, caller, server, AsyncIO.Later(5000), 5) = Async.Ok); Expect(caller, 5, Async.Succeeded, 0);
+  ASSERT(N.ReadSome(server, some, 1, 1, n) = Ok); ASSERT((n = 1) & (some[1] = 7)); ASSERT(N.Close(stream) = Ok); ASSERT(N.Close(server) = Ok);
+  status := N.Connect(stream, address); ASSERT((status = Failed) OR (status = Pending));
+  IF status = Pending THEN ASSERT(Finished() = Failed); ASSERT(N.Close(stream) = Ok) END;
+  Done(caller); Quiet
+END Connections;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(Async.Open(tasks, 10) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  Messages; Talk; Connections;
+  ASSERT(AsyncIO.Close(poller, tasks) = Async.Ok)
+RETURN 0
+END main;
+END Main.

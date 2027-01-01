@@ -1,0 +1,61 @@
+(* One task starts a child, a second process, and waits until it has ended. Another task ticks meanwhile,
+   and then closes the input of the child. The child is this program again, with an argument. It waits until its input ends, and ends with status 7. *)
+MODULE Main;
+IMPORT Async, AsyncIO, Process, Text, Console := IO.Console, Workers := Host.Workers, C := Host.Console;
+
+CONST Start = 0; Ended = 10;   (* contexts; 1 to 3 are the ticks *)
+  NotYet = 3;   (* Reap: the child has not quite ended *)
+  NoMore = 1;   (* ReadSome: the input has ended *)
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; child, output, input: Workers.Handle; program: STRING;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Say;
+
+PROCEDURE AwaitEnd(step: Async.Step);
+BEGIN ASSERT(AsyncIO.AwaitReadable(poller, tasks, step, child, AsyncIO.Never, Ended) = Async.Ok)
+END AwaitEnd;
+
+PROCEDURE End(step: Async.Step);
+BEGIN ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+END End;
+
+(* Do one step, and say how the task goes on. *)
+PROCEDURE Do(step: Async.Step);
+VAR status, code: INTEGER;
+BEGIN
+  CASE step.context OF
+    Start: ASSERT(Workers.Spawn(child, output, input, program, "child") = 0); AwaitEnd(step)
+  | Ended:
+    ASSERT(step.outcome = Async.Succeeded); status := Workers.Reap(child, code);
+    IF status = NotYet THEN AwaitEnd(step)
+    ELSE
+      ASSERT(status = 0); Say("the child ended with status " + Text.FromInt(code)); ASSERT(code = 7);
+      ASSERT(Workers.Close(output) = 0); End(step)
+    END
+  | 1 .. 3:
+    Say("tick " + Text.FromInt(step.context));
+    IF step.context = 3 THEN ASSERT(Workers.Close(input) = 0); End(step)
+    ELSE ASSERT(AsyncIO.Sleep(poller, tasks, step, 300, step.context + 1) = Async.Ok)
+    END
+  END
+END Do;
+
+PROCEDURE main(): INTEGER;
+VAR step: Async.Step; task, ticks, result, status, n: INTEGER; block: ARRAY 10 OF BYTE;
+BEGIN
+  IF Process.ArgumentCount() = 1 THEN
+    REPEAT status := C.ReadSome(block, 0, LEN(block), n) UNTIL status # 0;
+    IF status = NoMore THEN result := 7 ELSE result := 10 + status END   (* So the parent sees when something is wrong with the input. *)
+  ELSE
+    ASSERT(Async.Open(tasks, 2) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok); ASSERT(Process.ProgramName(program) = Process.Ok);
+    ASSERT(Async.Spawn(tasks, Start, task) = Async.Ok); ASSERT(Async.Spawn(tasks, 1, ticks) = Async.Ok);
+    REPEAT
+      status := AsyncIO.Next(poller, tasks, AsyncIO.Forever, step); IF status = Async.Ok THEN Do(step) END
+    UNTIL status # Async.Ok;
+    ASSERT(status = Async.Empty); ASSERT(Async.Status(tasks, task) = Async.Succeeded)   (* Nobody waits any more, and the child has ended. *)
+  END
+RETURN result
+END main;
+END Main.

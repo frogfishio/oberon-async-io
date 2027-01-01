@@ -1,0 +1,802 @@
+(* What AsyncIO.Files does with its helpers and its jobs, on a model: each time, each call and each refusal is known exactly. *)
+MODULE Crew;
+IMPORT Async, P := AsyncIO, Files := AsyncIO.Files, F := IO.Files, IO, Cases, Disk := FakeFiles, Fake, Net := FakeNet, TCP := FakeTCP, UDP := FakeUDP, Children := FakeChildren, Workers := FakeWorkers, Console := FakeConsole,
+  Frames := AsyncIO.Files.Frames, Helper := AsyncIO.Files.Helper, Text;
+CONST Always = 1000000; Reader = 40;   (* the output of the first helper in Fake *)
+  Waits = 5;   (* beside the kinds of changes in Fake *)
+VAR refusal: INTEGER; widening: BOOLEAN;   (* what the system refuses in Doubt *)
+  files: Files.Helpers; a, b, c, step: Async.Step; r: Files.Result; ended: Async.Result; abc: BYTES;
+
+PROCEDURE Open(VAR p: P.Poller; VAR t: Async.Runtime; helpers, role: INTEGER);
+BEGIN
+  abc := BYTES("abc"::bytes); Workers.Role(role); ASSERT(~Files.Serve()); ASSERT(Files.OpenWith(files, p, t, helpers, Workers.Program) = Async.Ok); ASSERT(Text.Contains(Disk.Calls(), "read " + Workers.Program))
+END Open;
+
+(* Afterwards no pipe and no process of a helper is left open. *)
+PROCEDURE Close(VAR p: P.Poller; VAR t: Async.Runtime);
+BEGIN Fake.Rest; ASSERT(Files.Close(files, p, t, 0) = Async.Ok); ASSERT(Fake.Left(Reader) = 0)
+END Close;
+
+PROCEDURE Next(VAR p: P.Poller; VAR t: Async.Runtime; limit: INTEGER): INTEGER;
+BEGIN Fake.Rest; step.id := -5
+RETURN Files.Next(files, p, t, limit, step)
+END Next;
+
+(* The next step is one of this task, after so many milliseconds. *)
+PROCEDURE Comes(VAR p: P.Poller; VAR t: Async.Runtime; VAR task: Async.Step; outcome, value, after: INTEGER);
+VAR before: INTEGER;
+BEGIN
+  before := P.Now(); ASSERT(Next(p, t, P.Forever) = Async.Ok); ASSERT(step.id = task.id); ASSERT(step.outcome = outcome); ASSERT(step.value = value);
+  ASSERT(P.Now() - before = after * Fake.Millisecond); task := step
+END Comes;
+
+PROCEDURE Start(VAR p: P.Poller; VAR t: Async.Runtime; VAR task: Async.Step);
+BEGIN ASSERT(Async.Spawn(t, 0, task.id) = Async.Ok); Comes(p, t, task, 0, 0, 0)
+END Start;
+
+PROCEDURE End(VAR t: Async.Runtime; task: Async.Step);
+BEGIN ASSERT(Async.Complete(t, task, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(t, task.id, ended) = Async.Ok)
+END End;
+
+(* Nothing comes now, and no time passes. *)
+PROCEDURE Quiet(VAR p: P.Poller; VAR t: Async.Runtime; limit: INTEGER);
+VAR before: INTEGER;
+BEGIN before := P.Now(); ASSERT(Next(p, t, limit) = Async.Empty); ASSERT(P.Now() = before); ASSERT(step.id = -5)
+END Quiet;
+
+PROCEDURE Load(VAR t: Async.Runtime; task: Async.Step; path: STRING; deadline: INTEGER);
+BEGIN ASSERT(Files.ReadAll(files, t, task, path, 100, deadline, 0) = Async.Ok)
+END Load;
+
+PROCEDURE Store(VAR t: Async.Runtime; task: Async.Step; path: STRING; durable: BOOLEAN; deadline: INTEGER);
+BEGIN ASSERT(Files.Append(files, t, task, path, abc, durable, deadline, 0) = Async.Ok)
+END Store;
+
+(* A helper hangs with a job that nobody waits for: the deadline came, or the task was cancelled. If no task of the program is left, Next says so at once, whatever
+   the limit. If one is left, Next waits for that, and does not look around for nothing meanwhile. *)
+PROCEDURE Hung(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR way, pipe: INTEGER; stream: TCP.Stream;
+BEGIN
+  Open(p, t, 2, Workers.Mute);
+  FOR way := 0 TO 1 DO
+    Start(p, t, a); Load(t, a, "x", P.Later(50));
+    IF way = 0 THEN Comes(p, t, a, Async.Failed, P.TimedOut, 50); End(t, a)
+    ELSE Quiet(p, t, 0); ASSERT(Async.Cancel(t, a.id) = Async.Ok); ASSERT(Async.Take(t, a.id, ended) = Async.Ok)
+    END;
+    Quiet(p, t, P.Forever); Quiet(p, t, 0); Quiet(p, t, 1000);
+    Start(p, t, b); ASSERT(P.Sleep(p, t, b, 1000, 0) = Async.Ok); Comes(p, t, b, 0, 0, 1000); ASSERT(Fake.waits < 12);
+    FOR pipe := 0 TO 1 DO   (* It waits for a socket. *)
+      Fake.Mark(0, 0, FALSE); Fake.Soon(0, 0, 700); stream := Cases.streams[0]; ASSERT(P.AwaitRead(p, t, b, stream, P.Never, 0) = Async.Ok); Comes(p, t, b, Async.Succeeded, 0, 700)
+    END;
+    End(t, b); Quiet(p, t, P.Forever)
+  END;
+  Close(p, t); ASSERT(Fake.Held() = 2)
+END Hung;
+
+(* The calls for each kind of job, in their order. *)
+PROCEDURE Calls(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR said: STRING;
+BEGIN
+  Open(p, t, 1, Workers.Good); Start(p, t, a); said := Disk.Calls();
+  Store(t, a, "f", Files.Quick, P.Never); Comes(p, t, a, Async.Succeeded, 3, 0); ASSERT(Disk.Calls() = "append f;write 3;close;");
+  Store(t, a, "f", Files.Durable, P.Never); Comes(p, t, a, Async.Succeeded, 3, 0); ASSERT(Disk.Calls() = "append f;write 3;sync;close;");
+  ASSERT(Files.Replace(files, t, a, "f", abc, Files.Quick, P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Succeeded, 3, 0);
+  ASSERT(Disk.Calls() = "new f;write 3;publish;"); ASSERT(Files.Take(files, a, r) = Async.Ok); ASSERT(r.report.publication = F.Published);
+  ASSERT(Files.Replace(files, t, a, "f", abc, Files.Durable, P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Succeeded, 3, 0);
+  ASSERT(Disk.Calls() = "new f;write 3;sync and publish;");
+  Load(t, a, "f", P.Never); Comes(p, t, a, Async.Succeeded, 1, 0); ASSERT(Disk.Calls() = "read f;close;");
+  ASSERT(Files.Read(files, t, a, "file", 1, 2, P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Succeeded, 2, 0); ASSERT(Disk.Calls() = "read file;seek;close;");
+  ASSERT(Files.Take(files, a, r) = Async.Ok); ASSERT(r.data = BYTES("il"::bytes));
+  End(t, a); Close(p, t)
+END Calls;
+
+PROCEDURE Told(stage, reason, closing: INTEGER);
+BEGIN
+  ASSERT(Files.Take(files, a, r) = Async.Ok); ASSERT(r.status # IO.Ok); ASSERT(r.report.stage = stage); ASSERT(r.report.reason = reason);
+  ASSERT(r.report.closeReason = closing); ASSERT(LEN(r.data) = 0); ASSERT((r.report.errorAt = -1) OR (stage = F.Publish))
+END Told;
+
+(* Each failure of IO.Files is told as it was, the first one as the reason. *)
+PROCEDURE Reports(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR i: INTEGER; said, long: STRING;
+BEGIN
+  Open(p, t, 1, Workers.Good); Start(p, t, a);
+  Disk.Fail("close", ""); Load(t, a, "f", P.Never); Comes(p, t, a, Async.Failed, F.Other, 0); Told(F.Closing, F.Other, F.Other);
+  Store(t, a, "f", Files.Durable, P.Never); Comes(p, t, a, Async.Failed, F.Other, 0); Told(F.Closing, F.Other, F.Other); ASSERT(r.bytes = 3);
+  Disk.Fail("sync", "close"); Store(t, a, "f", Files.Durable, P.Never); Comes(p, t, a, Async.Failed, F.Other, 0); Told(F.Durability, F.Other, F.Other); ASSERT(r.bytes = 3);
+  Disk.Fail("sync", ""); Store(t, a, "f", Files.Durable, P.Never); Comes(p, t, a, Async.Failed, F.Other, 0); Told(F.Durability, F.Other, F.None);
+  Disk.Fail("write 3", ""); Store(t, a, "f", Files.Durable, P.Never); Comes(p, t, a, Async.Failed, F.Other, 0); Told(F.Write, F.Other, F.None);
+  Disk.Fail("get", "close"); Load(t, a, "f", P.Never); Comes(p, t, a, Async.Failed, F.Other, 0); Told(F.Read, F.Other, F.Other); ASSERT(r.bytes = 0);
+  Disk.Fail("seek", ""); ASSERT(Files.Read(files, t, a, "f", 0, 2, P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Failed, F.Other, 0); Told(F.Read, F.Other, F.None);
+  Disk.Fail("append f", ""); Store(t, a, "f", Files.Quick, P.Never); Comes(p, t, a, Async.Failed, F.Other, 0); Told(F.Open, F.Other, F.None);
+  Disk.Fail("publish", "sync and publish");
+  ASSERT(Files.Replace(files, t, a, "f", abc, Files.Quick, P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Failed, Files.Uncertain, 0); Told(F.Publish, F.Other, 1);
+  ASSERT(r.report.cleanupReason = 2); ASSERT(r.report.publication = F.Unknown); ASSERT(r.report.errorAt = 4); ASSERT(r.bytes = 0);
+  Disk.Fail("sync", "no reason"); Store(t, a, "f", Files.Durable, P.Never); Comes(p, t, a, Async.Failed, F.Other, 0); Told(F.Durability, F.None, F.None);
+  (* The first of two blocks cannot be written, so the second one is not even tried. *)
+  FOR i := 1 TO 15 DO abc := abc + abc END; said := Disk.Calls(); Disk.Fail("write 65536", "publish");
+  ASSERT(Files.Replace(files, t, a, "f", abc, Files.Quick, P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Failed, Files.Uncertain, 0); ASSERT(Disk.Calls() = "new f;write 65536;publish;");
+  Disk.Fail("", ""); ASSERT(Files.ReadAll(files, t, a, "f", -1, P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Failed, F.InvalidLimit, 0); Told(F.Validate, F.InvalidLimit, F.None);
+  (* Paths that are too long, in characters or in bytes. IO.Files is not even asked. *)
+  said := Disk.Calls(); FOR i := 1 TO 2100 DO long := long + STR(CHR(233)) END;
+  FOR i := 1 TO 2 DO
+    Load(t, a, long, P.Never); Comes(p, t, a, Async.Failed, F.InvalidPath, 0); Told(F.Validate, F.InvalidPath, F.None);
+    ASSERT(Files.Replace(files, t, a, long, abc, Files.Quick, P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Failed, F.InvalidPath, 0); Told(F.Open, F.InvalidPath, F.None);
+    ASSERT(r.report.publication = F.NotPublished); long := long + long
+  END;
+  ASSERT(Disk.Calls() = "");
+  Disk.Fail("", ""); Load(t, a, "none", P.Never); Comes(p, t, a, Async.Failed, F.Missing, 0); Told(F.Open, F.Missing, F.None);
+  End(t, a); Close(p, t)
+END Reports;
+
+(* A result belongs to the task of the step that Next gave last, and to no other. *)
+PROCEDURE Whose(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR old: Async.Step;
+BEGIN
+  Open(p, t, 2, Workers.Good); Start(p, t, a); old := a; Load(t, a, "first", P.Never); Start(p, t, b); Load(t, b, "second", P.Never);
+  ASSERT(Next(p, t, 0) = Async.Ok); ASSERT(step.id = a.id); a := step; ASSERT(Files.Take(files, b, r) = Async.Empty); ASSERT(Files.Take(files, a, r) = Async.Ok);
+  ASSERT(r.data = BYTES("first"::bytes)); ASSERT(Files.Take(files, a, r) = Async.Empty); End(t, a);
+  ASSERT(Next(p, t, 0) = Async.Ok); ASSERT(step.id = b.id); ASSERT(Files.Take(files, a, r) = Async.Empty); ASSERT(Files.Take(files, step, r) = Async.Ok);
+  ASSERT(r.data = BYTES("second"::bytes)); End(t, step); Close(p, t)
+END Whose;
+
+(* The system refuses to watch the pipes. A helper that has a job goes on with it, and the answer counts. Nobody is killed. *)
+PROCEDURE Unwatched(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR kills, spawns: INTEGER;
+BEGIN
+  spawns := Workers.spawns; kills := Workers.kills; Fake.Refuse(Fake.Adds, Always, Fake.Keep); Open(p, t, 1, Workers.Held); Start(p, t, a);
+  Store(t, a, "f", Files.Quick, P.Later(5000)); ASSERT(Next(p, t, 2000) = Async.Empty); ASSERT(Fake.waits < 60);   (* It looks again and again, but not all the time. *)
+  ASSERT(Disk.Calls() # ""); ASSERT(Workers.kills = kills); Workers.Go(0); ASSERT(Next(p, t, 100) = Async.Ok); ASSERT(step.outcome = Async.Succeeded); ASSERT(step.value = 3); a := step;
+  (* Nor is one that takes too long, and Next does not wait for it. *)
+  Store(t, a, "f", Files.Quick, P.Later(300)); Comes(p, t, a, Async.Failed, Files.Uncertain, 300); End(t, a); Quiet(p, t, P.Forever); Workers.Go(0);
+  Start(p, t, a); Fake.Refuse(Fake.Adds, 0, Fake.Keep); Load(t, a, "f", P.Never); ASSERT(Next(p, t, 200) = Async.Empty); Workers.Go(0);
+  Comes(p, t, a, Async.Succeeded, 1, 0); ASSERT(Files.Take(files, a, r) = Async.Ok); ASSERT(r.data = BYTES("f"::bytes));
+  ASSERT(Workers.spawns = spawns + 1); ASSERT(Workers.kills = kills);
+  (* The pipe is full, and the system refuses. *)
+  Fake.Refuse(Fake.Adds, Always, Fake.Keep); Workers.Narrow(20); Store(t, a, "f", Files.Quick, P.Never); ASSERT(Next(p, t, 500) = Async.Empty); Workers.Widen(0);
+  ASSERT(Next(p, t, 200) = Async.Empty); Workers.Go(0); ASSERT(Next(p, t, 200) = Async.Ok); ASSERT(step.value = 3); End(t, step);
+  ASSERT(Workers.spawns = spawns + 1); ASSERT(Workers.kills = kills); Close(p, t); Fake.Refuse(Fake.Adds, 0, Fake.Keep)
+END Unwatched;
+
+(* How long a helper that does not do what it should may stay: one that has closed its output 1 second, one that never says hello 30 seconds, one that talks
+   nonsense not at all. *)
+PROCEDURE Patience(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR kills: INTEGER;
+BEGIN
+  Workers.Stays(TRUE); kills := Workers.kills; Open(p, t, 1, Workers.Shuts); Start(p, t, a);
+  Load(t, a, "f", P.Never); ASSERT(Next(p, t, 999) = Async.Empty); ASSERT(Workers.kills = kills); ASSERT(Fake.waits < 40);
+  ASSERT(Next(p, t, 200) = Async.Ok); ASSERT((step.outcome = Async.Failed) & (step.value = Files.Lost)); ASSERT(Workers.kills = kills + 1); a := step;
+  Workers.Role(Workers.Noisy); Store(t, a, "f", Files.Quick, P.Never); ASSERT(Next(p, t, 200) = Async.Ok); ASSERT(step.value = Files.Uncertain); ASSERT(Workers.kills = kills + 2); a := step;
+  Workers.Role(Workers.Silent); Load(t, a, "f", P.Never); ASSERT(Next(p, t, 29999) = Async.Empty); ASSERT(Workers.kills = kills + 2);
+  Workers.Role(Workers.Good); ASSERT(Next(p, t, 200) = Async.Ok); ASSERT(step.value = 1); ASSERT(Workers.kills = kills + 3); End(t, step);
+  (* So it is if the system refuses to watch the pipe. *)
+  Workers.Stays(FALSE); Close(p, t); Workers.Stays(TRUE); Fake.Refuse(Fake.Adds, Always, Fake.Keep); Open(p, t, 1, Workers.Silent); Start(p, t, a); kills := Workers.kills;
+  Load(t, a, "f", P.Never); ASSERT(Next(p, t, 29999) = Async.Empty); ASSERT(Workers.kills = kills); Workers.Role(Workers.Good);
+  ASSERT(Next(p, t, 300) = Async.Ok); ASSERT(step.value = 1); ASSERT(Workers.kills = kills + 1); End(t, step);
+  Workers.Stays(FALSE); Close(p, t); Fake.Refuse(Fake.Adds, 0, Fake.Keep); Workers.Stays(TRUE); Open(p, t, 1, Workers.Slow); Start(p, t, a); kills := Workers.kills;
+  Load(t, a, "f", P.Later(30001)); Comes(p, t, a, Async.Failed, P.TimedOut, 30001); ASSERT(Workers.kills = kills + 1); End(t, a); Workers.Stays(FALSE); Close(p, t)
+END Patience;
+
+(* Six helpers in a row end at once, and the other place is taken. After a second one more is tried, although nothing else happens. *)
+PROCEDURE Barred(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR spawns: INTEGER;
+BEGIN
+  Open(p, t, 2, Workers.Mute); Start(p, t, a); Load(t, a, "x", P.Never); Quiet(p, t, 0); spawns := Workers.spawns; Start(p, t, b);
+  (* The second one, which is idle, ends without its job. *)
+  Workers.Role(Workers.Quits); Workers.Quit(1); Load(t, b, "y", P.Never); ASSERT(Next(p, t, 900) = Async.Empty); ASSERT(Workers.spawns = spawns + 5);
+  Workers.Role(Workers.Good); ASSERT(Next(p, t, P.Forever) = Async.Ok); ASSERT(step.id = b.id); ASSERT(step.value = 1); ASSERT(Workers.spawns = spawns + 6); End(t, step);
+  Close(p, t)
+END Barred;
+
+(* Jobs for the same file are done in their order; others pass. A job that waited for one that was cancelled goes on at once. *)
+PROCEDURE Line(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR said: STRING; d: Async.Step; k: INTEGER;
+BEGIN
+  Open(p, t, 3, Workers.Held); Start(p, t, a); Load(t, a, "x", P.Never); Start(p, t, b); Store(t, b, "x", Files.Quick, P.Never);
+  Start(p, t, c); Load(t, c, "x", P.Never); said := Disk.Calls(); Quiet(p, t, 0); said := said + Disk.Calls(); ASSERT(said = "read x;close;");
+  Start(p, t, a); Load(t, a, "y", P.Never); Quiet(p, t, 0); ASSERT(Disk.Calls() = "read y;close;");
+  ASSERT(Async.Cancel(t, b.id) = Async.Ok); ASSERT(Async.Take(t, b.id, ended) = Async.Ok); Quiet(p, t, 0); ASSERT(Disk.Calls() = "read x;close;");
+  Workers.Go(1); Comes(p, t, a, Async.Succeeded, 1, 0); End(t, a); Workers.Go(2); Comes(p, t, c, Async.Succeeded, 1, 0); End(t, c);
+  Workers.Go(0); ASSERT(Next(p, t, 0) = Async.Ok); ASSERT((step.outcome = Async.Succeeded) & (step.value = 1)); End(t, step); Close(p, t);   (* the first one *)
+  (* The first write has its answer last of all. The second one to the same path and the read behind it are not even begun before that, although helpers are free.
+     A write to another path goes ahead, and ends first. *)
+  Open(p, t, 4, Workers.Held); Quiet(p, t, 0); Start(p, t, a); Store(t, a, "x", Files.Quick, P.Never); Quiet(p, t, 0); ASSERT(Disk.Calls() = "append x;write 3;close;");
+  Start(p, t, b); Store(t, b, "x", Files.Quick, P.Never); Start(p, t, c); Load(t, c, "x", P.Never); Start(p, t, d); Store(t, d, "y", Files.Quick, P.Never);
+  Quiet(p, t, 0); ASSERT(Disk.Calls() = "append y;write 3;close;"); Workers.Go(1); Comes(p, t, d, Async.Succeeded, 3, 0); End(t, d);
+  Quiet(p, t, 0); ASSERT(Disk.Calls() = ""); Workers.Go(0); Comes(p, t, a, Async.Succeeded, 3, 0); End(t, a);
+  Quiet(p, t, 0); ASSERT(Disk.Calls() = "append x;write 3;close;"); FOR k := 0 TO 3 DO Workers.Go(k) END; Comes(p, t, b, Async.Succeeded, 3, 0); End(t, b);
+  Quiet(p, t, 0); ASSERT(Disk.Calls() = "read x;close;"); FOR k := 0 TO 3 DO Workers.Go(k) END; Comes(p, t, c, Async.Succeeded, 1, 0); End(t, c); Close(p, t)
+END Line;
+
+(* A job is with a helper that is not ready yet, and its wait ends. The helper knows nothing of it, so nothing was written, and the next job for the same file does
+   not wait for it. *)
+PROCEDURE Unready(VAR p: P.Poller; VAR t: Async.Runtime);
+BEGIN
+  Open(p, t, 1, Workers.Silent); Start(p, t, a); Store(t, a, "f", Files.Quick, P.Never); Quiet(p, t, 0); ASSERT(Files.Stop(files, t, a.id) = Async.Ok);
+  Comes(p, t, a, Async.Cancelled, 0, 0); ASSERT(Files.Stop(files, t, a.id) = Async.Invalid);
+  Store(t, a, "f", Files.Quick, P.Later(100)); Comes(p, t, a, Async.Failed, P.TimedOut, 100); End(t, a); Quiet(p, t, P.Forever); Close(p, t);
+  Open(p, t, 2, Workers.Held); Start(p, t, a); Load(t, a, "x", P.Never); Quiet(p, t, 0); Workers.Role(Workers.Silent); Workers.Quit(1);
+  Start(p, t, b); Store(t, b, "f", Files.Quick, P.Never); Quiet(p, t, 0); ASSERT(Files.Stop(files, t, b.id) = Async.Ok); Comes(p, t, b, Async.Cancelled, 0, 0);
+  Workers.Role(Workers.Good); Load(t, b, "f", P.Never); Workers.Go(0); Comes(p, t, a, Async.Succeeded, 1, 0); End(t, a); Comes(p, t, b, Async.Succeeded, 1, 0); End(t, b);
+  Close(p, t)
+END Unready;
+
+(* Deadlines of jobs that wait in line, and of those that a helper has, each at its time. *)
+PROCEDURE Deadlines(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR d: Async.Step; said: STRING;
+BEGIN
+  Open(p, t, 1, Workers.Mute); Start(p, t, a); Load(t, a, "x", P.Later(300)); Start(p, t, b); Load(t, b, "y", P.Later(100)); Start(p, t, c); Store(t, c, "z", Files.Quick, P.Later(400));
+  Start(p, t, d); Load(t, d, "patient", P.Never); Comes(p, t, b, Async.Failed, P.TimedOut, 100); End(t, b); Comes(p, t, a, Async.Failed, P.TimedOut, 200); End(t, a);
+  Comes(p, t, c, Async.Failed, P.TimedOut, 100); ASSERT(Fake.waits < 20); End(t, c); ASSERT(Next(p, t, 5000) = Async.Empty); ASSERT(Fake.waits < 20);
+  ASSERT(Files.Stop(files, t, d.id) = Async.Ok); Comes(p, t, d, Async.Cancelled, 0, 0); End(t, d); Close(p, t);
+  Open(p, t, 1, Workers.Good); Start(p, t, a); Disk.Fail("get", ""); Load(t, a, "f", P.Never); Comes(p, t, a, Async.Failed, F.Other, 0); Disk.Fail("", "");
+  ASSERT(Files.ReadAll(files, t, a, "long name", 4, P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Failed, F.TooLarge, 0); Told(F.Read, F.TooLarge, F.None); ASSERT(r.bytes = 0);
+  End(t, a); Close(p, t);
+  (* The time of a write is over when it is asked for, and a helper is free. It gets nothing of it. *)
+  Open(p, t, 1, Workers.Good); Quiet(p, t, 0); Start(p, t, a); said := Disk.Calls(); Store(t, a, "f", Files.Quick, P.Now() - 1); Comes(p, t, a, Async.Failed, P.TimedOut, 0);
+  End(t, a); Quiet(p, t, 0); ASSERT(Disk.Calls() = ""); Close(p, t)
+END Deadlines;
+
+(* The system refuses to watch the pipe of a helper whose job nobody waits for. A task that waits for a socket is still waited for. *)
+PROCEDURE Beside(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR stream: TCP.Stream;
+BEGIN
+  Fake.Refuse(Fake.Adds, Always, Fake.Keep); Fake.Only(Reader); Open(p, t, 1, Workers.Mute); Start(p, t, a);
+  Load(t, a, "x", P.Later(200)); Comes(p, t, a, Async.Failed, P.TimedOut, 200); stream := Cases.streams[0]; Fake.Soon(0, 0, 700);
+  ASSERT(P.AwaitRead(p, t, a, stream, P.Never, 0) = Async.Ok); ASSERT(Next(p, t, P.Forever) = Async.Ok); ASSERT(step.outcome = Async.Succeeded); ASSERT(Fake.waits < 40);
+  End(t, step); Quiet(p, t, P.Forever); Close(p, t); Fake.Only(-1); Fake.Refuse(Fake.Adds, 0, Fake.Keep)
+END Beside;
+
+(* An idle helper is taken before one is started, and one that has ended without a job is not killed. After six starts for nothing there is one start in a second,
+   however many jobs wait, and Next does not look all the time meanwhile. *)
+PROCEDURE Starts(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR spawns, kills: INTEGER;
+BEGIN
+  spawns := Workers.spawns; kills := Workers.kills; Open(p, t, 2, Workers.Good); Quiet(p, t, 0); Start(p, t, a); Workers.Quit(0); Load(t, a, "f", P.Never);
+  Comes(p, t, a, Async.Succeeded, 1, 0); Load(t, a, "f", P.Never); Comes(p, t, a, Async.Succeeded, 1, 0); ASSERT(Workers.spawns = spawns + 2); ASSERT(Workers.kills = kills);
+  End(t, a); Close(p, t);
+  Open(p, t, 3, Workers.Mute); Start(p, t, a); Load(t, a, "x", P.Never); Quiet(p, t, 0); Workers.Role(Workers.Quits); Workers.Quit(1); Workers.Quit(2); spawns := Workers.spawns;
+  Start(p, t, b); Load(t, b, "y", P.Never); Start(p, t, c); Load(t, c, "z", P.Never); ASSERT(Next(p, t, 900) = Async.Empty); ASSERT(Workers.spawns - spawns <= 5);
+  spawns := Workers.spawns; Workers.Role(Workers.Silent); ASSERT(Next(p, t, 1000) = Async.Empty); ASSERT(Workers.spawns = spawns + 1); ASSERT(Fake.waits < 40);
+  ASSERT(Next(p, t, 1000) = Async.Empty); ASSERT(Workers.spawns = spawns + 2); ASSERT(Next(p, t, 5000) = Async.Empty); ASSERT(Workers.spawns = spawns + 2); ASSERT(Fake.waits < 40);
+  Start(p, t, step); Load(t, step, "w", P.Never); ASSERT(Next(p, t, 5000) = Async.Empty); ASSERT(Fake.waits < 40); Close(p, t)
+END Starts;
+
+PROCEDURE Ends(VAR p: P.Poller; VAR t: Async.Runtime; task: Async.Step; outcome, value: INTEGER);
+BEGIN
+  Fake.Rest; ASSERT(P.Next(p, t, 0, step) = Async.Ok); ASSERT(step.id = task.id); ASSERT(step.outcome = outcome); ASSERT(step.value = value);
+  ASSERT(Files.Take(files, step, r) = Async.Invalid); End(t, step)
+END Ends;
+
+(* Close without patience. Each task hears what became of its job, and nothing is left behind. *)
+PROCEDURE Closing(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR i: INTEGER;
+BEGIN
+  Open(p, t, 3, Workers.Held); Start(p, t, a); Store(t, a, "f", Files.Quick, P.Never); Start(p, t, b); Load(t, b, "x", P.Never); Start(p, t, c); Load(t, c, "f", P.Never);
+  Quiet(p, t, 0); Close(p, t); ASSERT(Files.Close(files, p, t, 0) = Async.Invalid);
+  Ends(p, t, c, Async.Cancelled, 0); Ends(p, t, a, Async.Cancelled, Files.Uncertain); Ends(p, t, b, Async.Cancelled, 0); ASSERT(Async.Active(t) = 0);
+  (* The answer is there already. *)
+  Open(p, t, 1, Workers.Held); Start(p, t, a); Store(t, a, "g", Files.Quick, P.Never); Quiet(p, t, 0); Workers.Go(0); Close(p, t); Ends(p, t, a, Async.Succeeded, 3); ASSERT(Async.Active(t) = 0);
+  (* Two answers came together, and one of them was not given yet. *)
+  Open(p, t, 2, Workers.Good); Start(p, t, a); Load(t, a, "x", P.Never); Start(p, t, b); Load(t, b, "x", P.Never); ASSERT(Next(p, t, 0) = Async.Ok); End(t, step); Close(p, t);
+  FOR i := Async.Active(t) TO 1 BY -1 DO ASSERT(P.Next(p, t, 0, step) = Async.Ok); End(t, step) END;
+  (* All of the tasks stand in line, and are cancelled one after the other; their places in the runtime are used again. *)
+  Open(p, t, 1, Workers.Held); Start(p, t, a); Load(t, a, "x", P.Never);
+  FOR i := 1 TO 100 DO
+    Start(p, t, b); Load(t, b, "y", P.Never);
+    IF i MOD 3 # 0 THEN ASSERT(Async.Cancel(t, b.id) = Async.Ok); ASSERT(Async.Take(t, b.id, ended) = Async.Ok)
+    ELSE ASSERT(Files.Stop(files, t, b.id) = Async.Ok); Comes(p, t, b, Async.Cancelled, 0, 0); End(t, b)
+    END
+  END;
+  Start(p, t, b); Load(t, b, "last", P.Never); Workers.Go(0); Comes(p, t, a, Async.Succeeded, 1, 0); End(t, a); Quiet(p, t, 0); Workers.Go(0); Comes(p, t, b, Async.Succeeded, 4, 0);
+  ASSERT(Files.Take(files, b, r) = Async.Ok); ASSERT(r.data = BYTES("last"::bytes)); End(t, b); Close(p, t)
+END Closing;
+
+(* An idle helper has ended, and nobody knows. Its job goes back to the front of the line, before a later one for the same file, and to another helper. *)
+PROCEDURE Back(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR said: STRING;
+BEGIN
+  Open(p, t, 1, Workers.Good); Quiet(p, t, 0); Start(p, t, a); Workers.Quit(0); said := Disk.Calls(); Store(t, a, "f", Files.Quick, P.Never); Start(p, t, b); Load(t, b, "f", P.Never);
+  Start(p, t, c); Load(t, c, "g", P.Never); Comes(p, t, a, Async.Succeeded, 3, 0); End(t, a); Comes(p, t, b, Async.Succeeded, 1, 0); End(t, b); Comes(p, t, c, Async.Succeeded, 1, 0); End(t, c);
+  ASSERT(Disk.Calls() = "append f;write 3;close;read f;close;read g;close;"); Close(p, t)
+END Back;
+
+(* While one helper is busy, the other one ends again and again before it does its job. That stays the first in the line, also when the second one is taken out. *)
+PROCEDURE Front(VAR p: P.Poller; VAR t: Async.Runtime);
+BEGIN
+  Open(p, t, 2, Workers.Held); Start(p, t, a); Load(t, a, "x", P.Never); Quiet(p, t, 0); Workers.Role(Workers.Quits); Workers.Quit(1);
+  Start(p, t, b); Load(t, b, "y", P.Never); Start(p, t, c); Load(t, c, "y", P.Never); ASSERT(Next(p, t, 900) = Async.Empty); ASSERT(Files.Stop(files, t, c.id) = Async.Ok);
+  Comes(p, t, c, Async.Cancelled, 0, 0); End(t, c); Workers.Role(Workers.Good); ASSERT(Next(p, t, 200) = Async.Ok); ASSERT(step.id = b.id); ASSERT(step.value = 1);
+  End(t, step); Close(p, t)
+END Front;
+
+(* Helpers that never get ready: they end after some time, or say something else than hello. The job ends with NoHelper. *)
+PROCEDURE Useless(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR i, status: INTEGER;
+BEGIN
+  Open(p, t, 1, Workers.Silent); Start(p, t, a); Load(t, a, "x", P.Never);
+  REPEAT INC(i); ASSERT(i < 10); status := Next(p, t, 2000); IF status = Async.Empty THEN Workers.Quit(0) END UNTIL status # Async.Empty;
+  ASSERT(status = Async.Ok); ASSERT(step.value = Files.NoHelper); ASSERT(i > 5); End(t, step); Close(p, t);
+  Open(p, t, 1, Workers.Odd); Start(p, t, a); Load(t, a, "x", P.Never); Comes(p, t, a, Async.Failed, Files.NoHelper, 0); End(t, a); Close(p, t)
+END Useless;
+
+(* A job that nobody wants any more before the helper has any of it is not done. Neither is a rest of an old job sent to a new helper. *)
+PROCEDURE Unsent(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR said: STRING;
+BEGIN
+  Open(p, t, 1, Workers.Good); Quiet(p, t, 0); Start(p, t, a); said := Disk.Calls(); Store(t, a, "f", Files.Quick, P.Never);
+  ASSERT(Async.Cancel(t, a.id) = Async.Ok); ASSERT(Async.Take(t, a.id, ended) = Async.Ok); Quiet(p, t, 0); ASSERT(Disk.Calls() = "");
+  Start(p, t, a); Workers.Narrow(20); Store(t, a, "f", Files.Quick, P.Never); Quiet(p, t, 0); Workers.Quit(0); Workers.Widen(0); Comes(p, t, a, Async.Failed, Files.Lost, 0);
+  Store(t, a, "g", Files.Quick, P.Never); Comes(p, t, a, Async.Succeeded, 3, 0); ASSERT(Disk.Calls() = "append g;write 3;close;"); End(t, a); Close(p, t)
+END Unsent;
+
+(* Open for what is open already, with another poller and another runtime. *)
+PROCEDURE Again(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR q: P.Poller; u: Async.Runtime; spawns: INTEGER;
+BEGIN
+  Open(p, t, 1, Workers.Good); ASSERT(Async.Open(u, 4) = Async.Ok); ASSERT(P.Open(q) = Async.Ok); spawns := Workers.spawns;
+  ASSERT(Files.OpenWith(files, q, u, 1, Workers.Program) = Async.Invalid); ASSERT(Workers.spawns = spawns); ASSERT(Files.Close(files, q, u, 0) = Async.Invalid);
+  ASSERT(P.Close(q, u) = Async.Ok); ASSERT(Async.Shutdown(u) = Async.Ok); Start(p, t, a); Load(t, a, "x", P.Never); Comes(p, t, a, Async.Succeeded, 1, 0); End(t, a);
+  Close(p, t)
+END Again;
+
+(* Three tasks whose numbers are in the same row of the table of jobs, so there are more than 2048. The first one stops, and then waits for another job. *)
+PROCEDURE Same(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR q: P.Poller; u: Async.Runtime; d: Async.Step; row: INTEGER;
+
+  PROCEDURE Fellow(VAR task: Async.Step);
+  VAR i: INTEGER;
+  BEGIN
+    Start(q, u, task);
+    WHILE task.id MOD Files.MaxJobs # row DO INC(i); ASSERT(i < 1090); ASSERT(Async.Suspend(u, task, 0) = Async.Ok); Start(q, u, task) END
+  END Fellow;
+
+  PROCEDURE Gone(VAR task: Async.Step);
+  BEGIN ASSERT(Files.Stop(files, u, task.id) = Async.Ok); Comes(q, u, task, Async.Cancelled, 0, 0); End(u, task)
+  END Gone;
+BEGIN
+  ASSERT(Async.Open(u, 5200) = Async.Ok); ASSERT(P.Open(q) = Async.Ok); Open(q, u, 1, Workers.Mute); Start(q, u, a); row := a.id MOD Files.MaxJobs; Load(u, a, "x", P.Never);
+  Fellow(b); Load(u, b, "y", P.Never); ASSERT(Files.Stop(files, u, a.id) = Async.Ok); Comes(q, u, a, Async.Cancelled, 0, 0);
+  Load(u, a, "z", P.Never); Fellow(c); ASSERT(P.Sleep(q, u, c, 1000, 7) = Async.Ok); ASSERT(Files.Stop(files, u, c.id) = Async.Invalid);
+  ASSERT(Files.Stop(files, u, b.id) = Async.Ok); Comes(q, u, b, Async.Cancelled, 0, 0); End(u, b);
+  ASSERT(Files.Stop(files, u, a.id) = Async.Ok); Comes(q, u, a, Async.Cancelled, 0, 0); End(u, a);
+  (* Three wait at once, and the one in the middle of the row stops first. *)
+  Fellow(a); Load(u, a, "x", P.Never); Fellow(b); Load(u, b, "y", P.Never); Fellow(d); Load(u, d, "z", P.Never);
+  Gone(b); Gone(d); Gone(a); Close(q, u);
+  ASSERT(P.Close(q, u) = Async.Ok); ASSERT(Async.Shutdown(u) = Async.Ok); WHILE Async.Drain(u, ended) = Async.Ok DO END
+END Same;
+
+(* What a helper does when the program ends in the middle of a Replace, and when it hears something that is no job. *)
+PROCEDURE Cut(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR header: Frames.Header; i: INTEGER; said: STRING;
+BEGIN
+  said := Disk.Calls(); Frames.Put(header, Frames.Replace, 1, 0, 3, 1); Console.Begin; FOR i := 0 TO Frames.Size - 1 DO Console.Give(header[i]) END;
+  FOR i := 1 TO 3 DO Console.Give(102) END; Helper.Work; ASSERT(Disk.Calls() = "new f;cancel;"); ASSERT(Console.said = Frames.Size);
+  Frames.Put(header, Frames.Data, 1, 0, 0, 1); Console.Begin; FOR i := 0 TO Frames.Size - 1 DO Console.Give(header[i]) END; Console.Give(102);
+  Helper.Work; ASSERT(Disk.Calls() = ""); ASSERT(Console.said = Frames.Size)
+END Cut;
+
+(* The system refuses even to wait for the time. Next says Broken then, but a job still ends at its deadline. *)
+PROCEDURE Helpless(VAR p: P.Poller; VAR t: Async.Runtime);
+BEGIN
+  Open(p, t, 1, Workers.Mute); Start(p, t, a); Load(t, a, "x", P.Later(50)); Quiet(p, t, 0); Fake.Deafen(TRUE);
+  ASSERT(Next(p, t, P.Forever) = P.Broken); ASSERT(Next(p, t, P.Forever) = P.Broken); ASSERT(Fake.waits < 20); Fake.Pass(60);
+  ASSERT(Next(p, t, P.Forever) = Async.Ok); ASSERT(step.id = a.id); ASSERT(step.outcome = Async.Failed); ASSERT(step.value = P.TimedOut); End(t, step);
+  Fake.Deafen(FALSE); Close(p, t)
+END Helpless;
+
+(* One read has hung. A write to the same file waits for it, and another read behind that. When the write is cancelled, the read can start at once. *)
+PROCEDURE Behind(VAR p: P.Poller; VAR t: Async.Runtime);
+BEGIN
+  Open(p, t, 2, Workers.Held); Quiet(p, t, 0); Start(p, t, a); Load(t, a, "f", P.Never); Start(p, t, b); Store(t, b, "f", Files.Quick, P.Never);
+  Start(p, t, c); Load(t, c, "f", P.Never); Quiet(p, t, 0); ASSERT(Async.Cancel(t, b.id) = Async.Ok); ASSERT(Async.Take(t, b.id, ended) = Async.Ok);
+  Workers.Role(Workers.Good); Comes(p, t, c, Async.Succeeded, 1, 0); ASSERT(~Fake.asleep); End(t, c); Workers.Go(0);
+  Comes(p, t, a, Async.Succeeded, 1, 0); End(t, a); Close(p, t)
+END Behind;
+
+(* A helper has been given a job, and its pipe takes nothing yet. Whoever stops waiting hears Uncertain, because the job is done later. *)
+PROCEDURE Handed(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR said: STRING;
+BEGIN
+  Open(p, t, 1, Workers.Good); Quiet(p, t, 0); Workers.Narrow(-1); Start(p, t, a); said := Disk.Calls(); Store(t, a, "f", Files.Quick, P.Later(100));
+  Comes(p, t, a, Async.Failed, Files.Uncertain, 100); End(t, a); ASSERT(Disk.Calls() = ""); Workers.Widen(0); Quiet(p, t, 0);
+  Start(p, t, a); Load(t, a, "x", P.Never); Comes(p, t, a, Async.Succeeded, 1, 0); ASSERT(Disk.Calls() = "append f;write 3;close;read x;close;"); End(t, a); Close(p, t)
+END Handed;
+
+(* What a helper may not say: an answer about another job, more bytes than the job wanted, an answer that counts bytes which never came. Then it is stopped at
+   once, and the job is lost. One that answers twice keeps its first answer, and the second one is not taken for the answer to the next job.
+   One that closes its output is told so by the end of its input, and ends before anybody must stop it. *)
+PROCEDURE Wrong(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR role, kills: INTEGER;
+BEGIN
+  FOR role := Workers.Stranger TO Workers.Few DO
+    kills := Workers.kills; Open(p, t, 1, role); Start(p, t, a); Load(t, a, "x", P.Never); Comes(p, t, a, Async.Failed, Files.Lost, 0);
+    ASSERT(Workers.kills = kills + 1); End(t, a); Close(p, t)
+  END;
+  Open(p, t, 1, Workers.Twice); Start(p, t, a); Load(t, a, "x", P.Never); Comes(p, t, a, Async.Succeeded, 0, 0); kills := Workers.kills;
+  Load(t, a, "x", P.Never); Comes(p, t, a, Async.Failed, Files.Lost, 0); ASSERT(Workers.kills = kills + 1); End(t, a); Close(p, t); kills := Workers.kills;
+  Open(p, t, 1, Workers.Shuts); Start(p, t, a); Load(t, a, "x", P.Never); Comes(p, t, a, Async.Failed, Files.Lost, 0); ASSERT(Workers.kills = kills); End(t, a); Close(p, t)
+END Wrong;
+
+(* The runner gives the program 16 MB. Whatever is taken from it for helpers and for jobs must come back. *)
+PROCEDURE Thrift(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR i: INTEGER; path, said: STRING;
+BEGIN
+  path := "0123456789abcdef"; FOR i := 1 TO 8 DO path := path + path END;
+  FOR i := 1 TO 2500 DO
+    Open(p, t, 1, Workers.Good); Start(p, t, a); ASSERT(Files.ReadAll(files, t, a, path, LEN(path), P.Never, 0) = Async.Ok); Comes(p, t, a, Async.Succeeded, LEN(path), 0);
+    ASSERT(Files.Take(files, a, r) = Async.Ok); End(t, a); Close(p, t); said := Disk.Calls()
+  END
+END Thrift;
+
+(* Close goes on as soon as the last helper has ended, and rests until then. The status of one that has ended can come a moment later. If the system does not
+   watch it, Close looks again every 2 ms. One that does not end is killed when the time is over. *)
+PROCEDURE Ending(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR before, kills: INTEGER;
+
+  PROCEDURE Until(helpers, after, most: INTEGER);
+  BEGIN
+    Open(p, t, helpers, Workers.Mute); Quiet(p, t, 0); Workers.Stays(TRUE); Workers.Ends(0, 35); before := P.Now(); Fake.Rest;
+    ASSERT(Files.Close(files, p, t, 1000) = Async.Ok); ASSERT(P.Now() - before = after * Fake.Millisecond); ASSERT(Fake.waits <= most);
+    ASSERT(Fake.Left(Reader) = 0); Workers.Stays(FALSE)
+  END Until;
+
+  (* The system refuses so often to wait with the set. Each time it rests with one helper alone. The helper ends after 35 ms, or is killed when its time,
+     `patience`, is over, and not later. *)
+  PROCEDURE Deaf(count, patience, after, rests: INTEGER);
+  VAR waits, kills: INTEGER;
+  BEGIN
+    Open(p, t, 1, Workers.Mute); Quiet(p, t, 0); Workers.Stays(TRUE); Workers.Ends(0, 35); before := P.Now(); waits := Children.waits; kills := Workers.kills;
+    Fake.Rest; Fake.Blind(count); ASSERT(Files.Close(files, p, t, patience) = Async.Ok); Fake.Blind(0); ASSERT(P.Now() - before = after * Fake.Millisecond);
+    ASSERT(Children.waits - waits = rests); ASSERT(Fake.waits <= 2 * rests + 1); ASSERT(Workers.kills - kills = ORD(patience < 35));
+    IF patience < 35 THEN ASSERT(Fake.Monotonic() = Workers.killed) END; ASSERT(Fake.Left(Reader) = 0); Fake.Later(100); Workers.Stays(FALSE)
+  END Deaf;
+BEGIN
+  kills := Workers.kills; Until(1, 35, 1); Workers.Early(2); Until(1, 39, 3); ASSERT(Workers.kills = kills);
+  Until(2, 1000, 12); ASSERT(Workers.kills = kills + 1); Open(p, t, 1, Workers.Mute); Fake.Refuse(Fake.Adds, 1, Fake.Keep); Close(p, t);
+  Open(p, t, 1, Workers.Mute); Quiet(p, t, 0); Workers.Stays(TRUE); Workers.Ends(0, 35); before := P.Now(); Fake.Refuse(Fake.Adds, 1, Fake.Keep);
+  ASSERT(Files.Close(files, p, t, 1000) = Async.Ok); ASSERT(P.Now() - before = 36 * Fake.Millisecond); Workers.Stays(FALSE);
+  (* There is no set at all. It rests all the same. *)
+  kills := Children.waits; Open(p, t, 1, Workers.Mute); Quiet(p, t, 0); Workers.Stays(TRUE); Workers.Ends(0, 35); before := P.Now(); Fake.Refuse(Fake.Creates, 1, Fake.Keep);
+  ASSERT(Files.Close(files, p, t, 1000) = Async.Ok); ASSERT(P.Now() - before = 36 * Fake.Millisecond); ASSERT(Children.waits - kills = 18);
+  ASSERT(Fake.Left(Reader) = 0); Workers.Stays(FALSE);
+  Deaf(1, 1000, 35, 1); Deaf(Always, 1000, 36, 18); Deaf(Always, 21, 21, 11); Deaf(1, 21, 21, 1); Deaf(Always, 0, 0, 0)
+END Ending;
+
+(* What OpenWith does not start: a script, whatever it holds, another program, a pipe with a name, and a file that is not there. *)
+PROCEDURE Others(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR spawns: INTEGER;
+BEGIN
+  spawns := Workers.spawns; ASSERT(~Files.Serve()); ASSERT(Files.OpenWith(files, p, t, 1, "#!/bin/sh " + Workers.Program) = Files.CannotStart);
+  ASSERT(Files.OpenWith(files, p, t, 1, "other") = Files.CannotStart); ASSERT(Files.OpenWith(files, p, t, 1, "none") = Files.CannotStart);
+  ASSERT(Files.OpenWith(files, p, t, 1, "pipe") = Files.CannotStart); ASSERT(Files.OpenWith(files, p, t, 1, "") = Files.CannotStart);
+  ASSERT(Files.Open(files, p, t, 1) = Files.CannotStart);   (* No file here has the name of this program. *)
+  ASSERT(Workers.spawns = spawns); Open(p, t, 1, Workers.Good); Close(p, t);
+  Workers.Role(Workers.Good); ASSERT(Files.OpenWith(files, p, t, 1, "# " + Workers.Program) = Async.Ok); Close(p, t)   (* no script *)
+END Others;
+
+(* Handles that can never be ready. This system takes them all, as some do, and would never say anything. *)
+PROCEDURE Never(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR child, output, input, listener, stream, socket, closed: Fake.Handle; code: INTEGER;
+
+  PROCEDURE Comes;
+  BEGIN ASSERT(P.Next(p, t, 0, step) = Async.Ok); ASSERT((step.id = a.id) & ((step.outcome = Async.Succeeded) OR (step.context = 0))); a := step
+  END Comes;
+
+  PROCEDURE Read(VAR handle: Fake.Handle; status: INTEGER);
+  BEGIN
+    ASSERT(P.AwaitReadable(p, t, a, handle, P.Never, 1) = status);
+    IF status = Async.Ok THEN Fake.Mark(handle.id MOD Fake.Most, 0, TRUE); Comes; Fake.Mark(handle.id MOD Fake.Most, 0, FALSE) END
+  END Read;
+
+  PROCEDURE Write(VAR handle: Fake.Handle; status: INTEGER);
+  BEGIN
+    ASSERT(P.AwaitWritable(p, t, a, handle, P.Never, 1) = status);
+    IF status = Async.Ok THEN Fake.Mark(handle.id MOD Fake.Most, 1, TRUE); Comes; Fake.Mark(handle.id MOD Fake.Most, 1, FALSE) END
+  END Write;
+BEGIN
+  Workers.Role(Workers.Silent); ASSERT(Workers.Spawn(child, output, input, "", "") = 0); ASSERT(Async.Spawn(t, 0, a.id) = Async.Ok); Comes;
+  listener := Cases.listener.handle; stream := Cases.streams[0].handle; socket := Cases.streams[1].handle; UDP.Messages(1);
+  Write(output, P.Broken); Write(listener, P.Broken); Read(input, P.Broken);
+  Read(child, Async.Ok); Read(output, Async.Ok); Read(listener, Async.Ok); Write(input, Async.Ok);
+  Write(stream, Async.Ok); Write(socket, Async.Ok); Read(socket, Async.Ok);
+  Fake.Mark(1, 0, TRUE); Write(socket, Async.Ok); Fake.Mark(1, 0, FALSE); UDP.Messages(-1);   (* A message is there, and no room for one. *)
+  Write(closed, P.Gone); Read(closed, P.Gone); End(t, a); ASSERT(Workers.Close(input) = 0); ASSERT(Workers.Close(output) = 0); ASSERT(Workers.Reap(child, code) = 0)
+END Never;
+
+(* Somebody wants to write to a child, or to a connection that Host.Net has begun. The host cannot tell them apart, so only what comes does. Whatever the library
+   asks, it takes nothing away: the owner of the child gets its status, once, and the one who calls Finish his answer. *)
+PROCEDURE Doubt(VAR p: P.Poller; VAR t: Async.Runtime);
+CONST Begun = 2;   (* the resource of the connection *)
+  Other = 3;       (* that of a stream that has nothing to do with it *)
+VAR child, output, input, begun, other, again: Fake.Handle; code, sets, way, after, flags, status, kid: INTEGER;
+
+  (* A task that has its turn, and nothing to do now, must say so before the next one has its turn. *)
+  PROCEDURE Park(VAR task: Async.Step);
+  BEGIN IF Async.IsRunning(t, task) THEN ASSERT(Async.Suspend(t, task, 99) = Async.Ok) END
+  END Park;
+
+  PROCEDURE Turn(VAR task: Async.Step);
+  BEGIN
+    IF ~Async.IsRunning(t, task) THEN
+      Park(a); Park(b); ASSERT(Async.Resume(t, task.id, Async.Succeeded, 0) = Async.Ok); ASSERT(P.Next(p, t, 0, step) = Async.Ok);
+      ASSERT((step.id = task.id) & (step.context = 99)); task := step
+    END
+  END Turn;
+
+  PROCEDURE Idle;
+  BEGIN Park(a); Park(b); ASSERT(P.Next(p, t, 0, step) = Async.Empty)
+  END Idle;
+
+  PROCEDURE New(VAR task: Async.Step);
+  BEGIN ASSERT(Async.Spawn(t, 0, task.id) = Async.Ok); ASSERT(P.Next(p, t, 0, step) = Async.Ok); ASSERT(step.id = task.id); task := step; Park(task)
+  END New;
+
+  PROCEDURE Told(VAR task: Async.Step; context, outcome, value: INTEGER);
+  BEGIN
+    Park(a); Park(b);
+    ASSERT(P.Next(p, t, 0, step) = Async.Ok); ASSERT((step.id = task.id) & (step.context = context)); ASSERT(step.outcome = outcome); ASSERT(step.value = value);
+    task := step
+  END Told;
+
+  PROCEDURE Born;
+  BEGIN Workers.Role(Workers.Silent); ASSERT(Workers.Spawn(child, output, input, "", "") = 0); kid := child.id MOD Fake.Most
+  END Born;
+
+  (* The owner gets the status now, and nobody gets it a second time. *)
+  PROCEDURE Collected;
+  BEGIN
+    again := child; ASSERT(Workers.Reap(child, code) = 0); ASSERT(code = Workers.Status); ASSERT(Workers.Reap(again, code) = 5); ASSERT(Workers.Close(input) = 0); ASSERT(Workers.Close(output) = 0);
+    Idle; ASSERT(Fake.Held() = sets)
+  END Collected;
+
+  PROCEDURE Write(VAR task: Async.Step; VAR handle: Fake.Handle; deadline: INTEGER);
+  BEGIN Turn(task); ASSERT(P.AwaitWritable(p, t, task, handle, deadline, 1) = Async.Ok)
+  END Write;
+
+  PROCEDURE Read(VAR task: Async.Step; VAR handle: Fake.Handle);
+  BEGIN Turn(task); ASSERT(P.AwaitReadable(p, t, task, handle, P.Never, 2) = Async.Ok)
+  END Read;
+
+  (* The connection is ready like this now, or with `early` already before somebody waits. Then Finish has the answer. *)
+  PROCEDURE Stands(read, write, early: BOOLEAN; extra: INTEGER);
+
+    PROCEDURE Comes;
+    BEGIN Fake.Mark(Begun, 0, read); Fake.Mark(Begun, 1, write); Fake.Extra(Begun, extra)
+    END Comes;
+  BEGIN
+    Net.Begun(Begun); IF early THEN Comes END; Write(a, begun, P.Never); IF ~early THEN Idle; Comes END;
+    Told(a, 1, Async.Succeeded, 0); IF read OR write THEN ASSERT(Net.Finish(begun) = 0); ASSERT(Net.Finish(begun) = 8) END;
+    Fake.Mark(Begun, 0, FALSE); Fake.Mark(Begun, 1, FALSE); Fake.Extra(Begun, 0); ASSERT(Fake.Held() = sets)
+  END Stands;
+
+  (* From now on the system refuses this so often, when it is asked about resource r. *)
+  PROCEDURE Refuse(r, count: INTEGER);
+  BEGIN
+    Fake.Only(r);
+    IF refusal = Fake.Creates THEN Fake.Refuse(Fake.Adds, 1, Fake.Keep) END;   (* Only then the second set is of no use. *)
+    IF refusal = Waits THEN Fake.Blind(count) ELSIF (refusal = Fake.Creates) & (count = Always) THEN Fake.Room(sets) ELSE Fake.Refuse(refusal, count, Fake.Keep) END
+  END Refuse;
+
+  PROCEDURE Obeys;
+  BEGIN Cases.Obey; Fake.Blind(0); Fake.Room(0); Fake.Only(-1)
+  END Obeys;
+
+  (* The next step, and what Next says before it, come after a few calls and in a short time, although nobody ends the wait. *)
+  PROCEDURE Soon;
+  VAR before, status, calls: INTEGER;
+  BEGIN
+    Park(a); Park(b); before := P.Now();
+    REPEAT
+      Fake.Rest; status := P.Next(p, t, 1000, step); INC(calls); ASSERT(Fake.waits < 500); ASSERT(calls < 30);
+      ASSERT((status = Async.Ok) OR (status = P.Broken))
+    UNTIL status = Async.Ok;
+    ASSERT(P.Now() - before <= 500 * Fake.Millisecond)
+  END Soon;
+
+  (* Task a wants to write to a child that has ended, and the system refuses so often to be asked about it. It hears Broken, and never that it could write.
+     Task b waits for the end, or for another stream, or not at all. *)
+  PROCEDURE Refused(count, flags, beside: INTEGER);
+  VAR i, seen, before: INTEGER;
+  BEGIN
+    before := P.Now(); Born; IF beside = 1 THEN Read(b, child) ELSIF beside = 2 THEN Read(b, other) END; Write(a, child, P.Never); Idle;
+    Fake.Mark(kid, 0, ODD(flags)); Fake.Extra(kid, flags - ORD(ODD(flags))); IF beside = 2 THEN Fake.Mark(Other, 0, TRUE) END; Refuse(kid, count);
+    FOR i := 0 TO ORD(beside > 0) DO
+      Soon;
+      IF step.id = a.id THEN ASSERT((step.context = 1) & (step.outcome = Async.Failed) & (step.value = P.Broken)); a := step; INC(seen)
+      ELSE ASSERT((step.id = b.id) & (step.context = 2) & (step.outcome = Async.Succeeded)); b := step; INC(seen, 10); Fake.Mark(Other, 0, FALSE)
+      END
+    END;
+    ASSERT(seen = 1 + 10 * ORD(beside > 0));
+    IF (refusal = Fake.Adds) & (count = Always) THEN ASSERT(P.Now() - before >= 50 * Fake.Millisecond) END;   (* It rested between the questions. *)
+    Obeys; Fake.Mark(kid, 0, TRUE); Collected
+  END Refused;
+
+  (* The question ends, and the system has watched the child all the same, or does not give it back. The second set is not used like that: a task sleeps, and
+     nothing disturbs it. *)
+  PROCEDURE Clean;
+  BEGIN
+    Born; Write(a, child, P.Never); Idle; Fake.Mark(kid, 0, TRUE); Fake.Extra(kid, 8); Fake.Only(kid);
+    IF refusal = Fake.Adds THEN Fake.Refuse(refusal, Always, Fake.Made) ELSE Fake.Refuse(refusal, 1, Fake.Made) END;   (* one: the first set gives it back *)
+    Soon;
+    ASSERT((step.id = a.id) & (step.outcome = Async.Failed) & (step.value = P.Broken)); a := step; Obeys;
+    ASSERT(P.Sleep(p, t, a, 50, 3) = Async.Ok); ASSERT(P.Next(p, t, 1000, step) = Async.Ok); ASSERT((step.id = a.id) & (step.context = 3));
+    ASSERT(Fake.Watched(kid) = 0); a := step; Collected
+  END Clean;
+
+  (* The same with a connection that stands or was refused, named to read first: it is named to write, too, so its answer comes. *)
+  PROCEDURE Stood(count: INTEGER);
+  BEGIN
+    Net.Begun(Begun); Write(a, begun, P.Never); Idle; Fake.Mark(Begun, 0, TRUE); Fake.Mark(Begun, 1, TRUE); Refuse(Begun, count);
+    Soon; ASSERT((step.id = a.id) & (step.context = 1) & (step.outcome = Async.Succeeded)); a := step; Obeys; ASSERT(Net.Finish(begun) = 0);
+    Fake.Mark(Begun, 0, FALSE); Fake.Mark(Begun, 1, FALSE); Idle; ASSERT(Fake.Held() = sets)
+  END Stood;
+
+  (* Flags: ready to read; hung up; both. *)
+  PROCEDURE Refusals;
+  VAR way, beside, count: INTEGER;
+  BEGIN
+    FOR way := 0 TO 2 DO
+      IF way = 0 THEN count := 1 ELSIF way = 1 THEN count := 4 ELSE count := Always END;
+      FOR beside := 0 TO 2 DO Refused(count, 1, beside); Refused(count, 8, beside); Refused(count, 9, beside) END;
+      Stood(count)
+    END;
+    IF (refusal = Fake.Adds) OR (refusal = Fake.Removes) THEN Clean END
+  END Refusals;
+
+  (* The system refuses to watch it to read, too, so the call says Broken, and nothing waits. Whoever waits already for its end stays. *)
+  PROCEDURE Unwidened;
+  VAR way: INTEGER;
+  BEGIN
+    FOR way := 0 TO 1 DO
+      Born; IF way = 1 THEN Read(b, child) END; Turn(a); Fake.Only(kid); Fake.Refuse(Fake.Changes, 1, refusal);
+      ASSERT(P.AwaitWritable(p, t, a, child, P.Never, 1) = P.Broken); ASSERT(Async.IsRunning(t, a)); Obeys; ASSERT(Fake.Watched(kid) = way);
+      Fake.Mark(kid, 0, TRUE); IF way = 1 THEN Told(b, 2, Async.Succeeded, 0) END; Collected
+    END;
+    Net.Begun(Begun); Turn(a); Fake.Only(Begun); Fake.Refuse(Fake.Changes, 1, refusal); ASSERT(P.AwaitWritable(p, t, a, begun, P.Never, 1) = P.Broken); Obeys;
+    ASSERT(Fake.Watched(Begun) = 0); Write(a, begun, P.Never); Idle; Fake.Mark(Begun, 1, TRUE); Told(a, 1, Async.Succeeded, 0); ASSERT(Net.Finish(begun) = 0);
+    Fake.Mark(Begun, 1, FALSE)
+  END Unwidened;
+BEGIN
+  New(a); New(b); sets := Fake.Held(); begun := Cases.streams[Begun].handle; other := Cases.streams[Other].handle;
+  IF widening THEN Unwidened ELSIF refusal >= 0 THEN Refusals ELSE
+  (* Nobody has waited here before, so nothing that is left of an older wait helps. *)
+  Born; Write(a, child, P.Never); Idle; Idle; Fake.Mark(kid, 0, TRUE); Told(a, 1, Async.Failed, P.Broken); Collected;
+  (* The child ends right after a look at it that named nothing, whoever looks: the call, or Next. The other wait stays whole, and the status is there. A call
+     that refuses at once is right as well here, if only it takes nothing away. *)
+  Born; Read(b, child); Turn(a); Fake.Follow(kid, 0); status := P.AwaitWritable(p, t, a, child, P.Never, 1);
+  ASSERT((status = Async.Ok) OR (status = P.Broken)); Fake.Mark(kid, 0, TRUE);
+  ASSERT(Fake.Alive(child)); IF status = Async.Ok THEN Told(a, 1, Async.Failed, P.Broken) END; Told(b, 2, Async.Succeeded, 0); Collected;
+  FOR way := 0 TO 1 DO   (* Only the flags of the event differ: named one side at a time, or both at once. *)
+    Fake.Together(way = 1);
+    (* It ends while one waits to write; while two wait, whoever came first; and before anybody waits. Flags: ready to read, with or without a hangup. *)
+    FOR flags := 0 TO 8 BY 8 DO
+      Born; Write(a, child, P.Never); Idle; Fake.Mark(kid, 0, TRUE); Fake.Extra(kid, flags); Told(a, 1, Async.Failed, P.Broken); Collected;
+      Born; Write(a, child, P.Never); Read(b, child); Idle; Fake.Mark(kid, 0, TRUE); Fake.Extra(kid, flags);
+      Told(a, 1, Async.Failed, P.Broken); Told(b, 2, Async.Succeeded, 0); Collected;
+      Born; Read(b, child); Write(a, child, P.Never); Idle; Fake.Mark(kid, 0, TRUE); Fake.Extra(kid, flags);
+      Told(a, 1, Async.Failed, P.Broken); Told(b, 2, Async.Succeeded, 0); Collected;
+      Born; Fake.Mark(kid, 0, TRUE); Fake.Extra(kid, flags); Write(a, child, P.Never); Told(a, 1, Async.Failed, P.Broken);
+      ASSERT(P.AwaitAgain(p, t, a, P.Never, 1) = Async.Ok); Told(a, 1, Async.Failed, P.Broken); Collected
+    END;
+    (* The connection stands, with or without data; it was refused, with all flags or with some; it failed. All that before and after the wait begins. *)
+    FOR after := 0 TO 1 DO
+      Stands(FALSE, TRUE, after = 0, 0); Stands(TRUE, TRUE, after = 0, 0); Stands(TRUE, TRUE, after = 0, 8); Stands(TRUE, TRUE, after = 0, 12);
+      Stands(FALSE, TRUE, after = 0, 4); Stands(TRUE, FALSE, after = 0, 4); Stands(FALSE, FALSE, after = 0, 4); Stands(FALSE, FALSE, after = 0, 12)
+    END
+  END;
+  Fake.Together(FALSE);
+  (* The wait for a child that lives ends like any other: at its deadline, by Stop, or with its task. The other one goes on. *)
+  Born; Read(b, child); Write(a, child, P.Later(50)); Fake.Later(60); Told(a, 1, Async.Failed, P.TimedOut); Write(a, child, P.Never);
+  ASSERT(P.Stop(p, t, a.id) = Async.Ok); Told(a, 1, Async.Cancelled, 0); Write(a, child, P.Never); ASSERT(Async.Cancel(t, a.id) = Async.Ok);
+  ASSERT(Async.Take(t, a.id, ended) = Async.Ok); Idle; Fake.Mark(kid, 0, TRUE); Told(b, 2, Async.Succeeded, 0); Collected; New(a);
+  (* Its owner collects it before anybody was told. *)
+  Born; Write(a, child, P.Never); Fake.Mark(kid, 0, TRUE); again := child; ASSERT(Workers.Reap(child, code) = 0); Told(a, 1, Async.Failed, P.Gone);
+  ASSERT(Workers.Reap(again, code) = 5); ASSERT(Workers.Close(input) = 0); ASSERT(Workers.Close(output) = 0);
+  (* The system says it at once. The other wait stays. *)
+  Born; Fake.Mute(kid); Turn(a); ASSERT(P.AwaitWritable(p, t, a, child, P.Never, 1) = P.Broken); Read(b, child); Turn(a);
+  ASSERT(P.AwaitWritable(p, t, a, child, P.Never, 1) = P.Broken); Idle; Fake.Mark(kid, 0, TRUE); Told(b, 2, Async.Succeeded, 0); Fake.Mute(-1); Collected;
+  (* Somebody calls Finish while the task still waits. From then on it is a stream, and that something can be read says nothing. *)
+  Net.Begun(Begun); Write(a, begun, P.Never); Idle; Net.Begun(-1); Fake.Mark(Begun, 0, TRUE); Idle; Fake.Mark(Begun, 1, TRUE); Told(a, 1, Async.Succeeded, 0);
+  (* The same task waits again for that stream: data is there, and no room to write. That is no child. *)
+  Fake.Mark(Begun, 1, FALSE); ASSERT(P.AwaitAgain(p, t, a, P.Never, 1) = Async.Ok); Idle; Fake.Mark(Begun, 1, TRUE); Told(a, 1, Async.Succeeded, 0);
+  Fake.Mark(Begun, 0, FALSE); Fake.Mark(Begun, 1, FALSE)
+  END;
+  Net.Begun(-1); Turn(a); End(t, a); Turn(b); End(t, b)
+END Doubt;
+
+(* Two tasks want to write to the same child, one after the other, and the system does not let anybody ask about it. While the first one is in doubt, the second is
+   refused, and the first one stays. When its wait has ended, by Broken, by its deadline or because it was cancelled, the second one has all its tries. *)
+PROCEDURE Second(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR child, output, input, again: Fake.Handle; way, kid, before, code, sets: INTEGER;
+
+  PROCEDURE New(VAR task: Async.Step);
+  BEGIN ASSERT(Async.Spawn(t, 0, task.id) = Async.Ok); Fake.Rest; ASSERT(P.Next(p, t, 0, step) = Async.Ok); ASSERT(step.id = task.id); task := step
+  END New;
+
+  (* The next step is that of this task, and Next can say Broken no more than a few times before it. *)
+  PROCEDURE Hears(VAR task: Async.Step; value: INTEGER);
+  BEGIN Fake.Rest; ASSERT(P.Next(p, t, 1000, step) = Async.Ok); ASSERT((step.id = task.id) & (step.outcome = Async.Failed) & (step.value = value)); task := step
+  END Hears;
+BEGIN
+  sets := Fake.Held();
+  FOR way := 0 TO 2 DO
+    Workers.Role(Workers.Silent); ASSERT(Workers.Spawn(child, output, input, "", "") = 0); kid := child.id MOD Fake.Most;
+    New(a); IF way = 1 THEN before := P.Later(45) ELSE before := P.Never END; ASSERT(P.AwaitWritable(p, t, a, child, before, 1) = Async.Ok);
+    Fake.Mark(kid, 0, TRUE); Fake.Blind(Always); Fake.Rest; ASSERT(P.Next(p, t, 35, step) = Async.Empty);
+    New(b); ASSERT(P.AwaitWritable(p, t, b, child, P.Never, 2) = P.Busy); ASSERT(Async.IsRunning(t, b)); ASSERT(Async.Suspend(t, b, 2) = Async.Ok);
+    IF way = 2 THEN ASSERT(Async.Cancel(t, a.id) = Async.Ok) ELSIF way = 1 THEN Hears(a, P.TimedOut); End(t, a) ELSE Hears(a, P.Broken); End(t, a) END;
+    New(c); ASSERT(P.AwaitWritable(p, t, c, child, P.Never, 3) = Async.Ok); before := P.Now(); Hears(c, P.Broken); ASSERT(P.Now() - before = 90 * Fake.Millisecond); End(t, c);
+    IF way = 2 THEN ASSERT(Async.Take(t, a.id, ended) = Async.Ok) END;
+    ASSERT(Async.Cancel(t, b.id) = Async.Ok); ASSERT(Async.Take(t, b.id, ended) = Async.Ok);
+    Fake.Blind(0); again := child; ASSERT(Workers.Reap(child, code) = 0); ASSERT(code = Workers.Status); ASSERT(Workers.Reap(again, code) = 5);
+    ASSERT(Workers.Close(input) = 0); ASSERT(Workers.Close(output) = 0); ASSERT(Fake.Held() = sets)
+  END
+END Second;
+
+(* A child that has ended is watched, the system does not give it back, and somebody waits to write to it once more. One place is to be taken out, and is asked
+   about. Both are tried again in later looks: the task hears Broken each time, and the place is given back when the system gives in. *)
+PROCEDURE Shared(VAR p: P.Poller; VAR t: Async.Runtime);
+VAR child, output, input: Fake.Handle; i, kid, code: INTEGER;
+BEGIN
+  Workers.Role(Workers.Silent); ASSERT(Workers.Spawn(child, output, input, "", "") = 0); kid := child.id MOD Fake.Most;
+  ASSERT(Async.Spawn(t, 0, a.id) = Async.Ok); ASSERT(P.Next(p, t, 0, a) = Async.Ok); Fake.Mark(kid, 0, TRUE); Fake.Only(kid); Fake.Refuse(Fake.Removes, Always, Fake.Keep);
+  FOR i := 1 TO 3 DO
+    ASSERT(P.AwaitWritable(p, t, a, child, P.Never, 1) = Async.Ok); Fake.Blind(i);
+    Fake.Rest; ASSERT(P.Next(p, t, 1000, a) = Async.Ok); ASSERT((a.context = 1) & (a.outcome = Async.Failed) & (a.value = P.Broken)); Fake.Blind(0);
+    ASSERT(P.Sleep(p, t, a, 25, 2) = Async.Ok); Fake.Rest; ASSERT(P.Next(p, t, 1000, a) = Async.Ok); ASSERT(a.context = 2); ASSERT(Fake.Watched(kid) # 0)
+  END;
+  Cases.Obey; Fake.Only(-1); ASSERT(P.Sleep(p, t, a, 25, 2) = Async.Ok); Fake.Rest; ASSERT(P.Next(p, t, 0, step) = Async.Empty); ASSERT(Fake.Watched(kid) = 0);
+  ASSERT(P.Next(p, t, 1000, a) = Async.Ok); End(t, a); ASSERT(Workers.Reap(child, code) = 0); ASSERT(Workers.Close(input) = 0); ASSERT(Workers.Close(output) = 0)
+END Shared;
+
+PROCEDURE Run*(name: STRING): BOOLEAN;
+VAR known: BOOLEAN;
+
+  PROCEDURE Do(part: Cases.Part);
+  BEGIN Cases.Begin; Cases.Do(part); Cases.Finish
+  END Do;
+BEGIN
+  known := TRUE;
+  IF name = "a helper hangs, and nobody waits" THEN Do(Hung)
+  ELSIF name = "the calls of each job" THEN Do(Calls)
+  ELSIF name = "the report of each failure" THEN Do(Reports)
+  ELSIF name = "whose result it is" THEN Do(Whose)
+  ELSIF name = "the pipes of a helper are not watched" THEN Do(Unwatched)
+  ELSIF name = "how long a helper may stay" THEN Do(Patience)
+  ELSIF name = "a helper is tried again" THEN Do(Barred)
+  ELSIF name = "jobs in a line" THEN Do(Line)
+  ELSIF name = "a job for a helper that is not ready" THEN Do(Unready)
+  ELSIF name = "deadlines of jobs" THEN Do(Deadlines)
+  ELSIF name = "a socket beside a helper that is not watched" THEN Do(Beside)
+  ELSIF name = "how often helpers are started" THEN Do(Starts)
+  ELSIF name = "Close without patience" THEN Do(Closing)
+  ELSIF name = "an idle helper has ended" THEN Do(Back)
+  ELSIF name = "the first in the line stays first" THEN Do(Front)
+  ELSIF name = "helpers that never get ready" THEN Do(Useless)
+  ELSIF name = "a job that nobody wants is not sent" THEN Do(Unsent)
+  ELSIF name = "open twice" THEN Do(Again)
+  ELSIF name = "jobs in one row of the table" THEN Do(Same)
+  ELSIF name = "a helper that hears half a job" THEN Do(Cut)
+  ELSIF name = "a deadline when the system refuses everything" THEN Do(Helpless)
+  ELSIF name = "a read behind a write that is cancelled" THEN Do(Behind)
+  ELSIF name = "a job that is handed over, and nothing of it sent" THEN Do(Handed)
+  ELSIF name = "what a helper may not say" THEN Do(Wrong)
+  ELSIF name = "Close rests until a helper ends" THEN Do(Ending)
+  ELSIF name = "what is not started" THEN Do(Others)
+  ELSIF name = "handles that can never be ready" THEN Do(Never)
+  ELSIF name = "a child or a connection" THEN refusal := -1; Do(Doubt)
+  ELSIF name = "a second one writes to a child" THEN Do(Second)
+  ELSIF name = "a child that is not given back, and waited for again" THEN Do(Shared)
+  ELSIF name = "a child, not taken in by the second set" THEN refusal := Fake.Adds; Do(Doubt)
+  ELSIF name = "a child, and no second set" THEN refusal := Fake.Creates; Do(Doubt)
+  ELSIF name = "a child, and the second set does not wait" THEN refusal := Waits; Do(Doubt)
+  ELSIF name = "a child, not given back by the second set" THEN refusal := Fake.Removes; Do(Doubt)
+  ELSIF name = "a child, not watched to read, too" THEN refusal := Fake.Keep; widening := TRUE; Do(Doubt)
+  ELSIF name = "a child, not watched to read, too, and forgotten" THEN refusal := Fake.Lose; widening := TRUE; Do(Doubt)
+  ELSIF name = "open and closed again and again" THEN Do(Thrift)
+  ELSE known := FALSE
+  END
+RETURN known
+END Run;
+END Crew.

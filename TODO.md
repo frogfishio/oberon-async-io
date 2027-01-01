@@ -1,20 +1,15 @@
 # What remains
 
-- UDP sockets, and the pipes and processes of @oberon/workers. The system could watch them in the same way.
-- Files: a call that reads, writes or syncs stops all tasks. A worker process could do it, and the task would wait for its answer. The poller cannot
-  watch such a process yet.
-- Speed: each wait tells the system about its socket and takes it back afterwards. At 1000 connections that is about a third of the time for an answer.
-  A socket could stay with the system between two waits. For that, `Host.Events` must say, without asking the system, whether a socket is in the
-  set, for what and with which cookie. The cookie then names the place, so the search for the second task on one stream is no longer needed either.
-  To keep in mind:
-  - Another task may use the same stream, and a task may go from one stream to another and back. The place comes from the cookie, never from the task.
-  - A socket without a waiter that gets data would wake the loop again and again. Take it out after the first such event.
-  - When a reader goes on and a writer still waits, or the other way round, the interest must shrink to what is left.
-  - `Next` says `Empty` when nothing can happen any more. Sockets without a waiter do not count there.
-  - Sockets without a waiter take places. Take them out before a wait is refused with `Full`.
-  - A cancelled task leaves its socket without a waiter. A closed socket leaves the set by itself, and its place must become free.
-  - If a change of the interest fails, nothing is certain. Take the socket out, whatever that answers, and put it in again.
-- If the system can not be asked that way: `AwaitAgain(poller, tasks, step, deadline, context)`, which waits once more for what the task waited for last. It
-  takes no stream, so none can be confused, and only tasks that use it leave their socket with the system. `Invalid` if the task has not waited yet, `Gone`
-  if the stream is closed. A server would say `AwaitRead` once and `AwaitAgain` in its loop.
-- Many events for one call of the system, and one look at the clock for each turn. Both gain much less than the point above.
+- Files: `AsyncIO.Files` reads and writes them. Left out until somebody needs it:
+  - Remove, rename, list a folder, ask for the size. They wait for the disk too.
+  - Sync a file by itself. `Durable` syncs what the same job has written.
+  - A file that stays open between jobs, and writing in the middle of one.
+  - End a job that hangs. Killing its helper would leave an `Append` half done.
+  - `AsyncIO.Next` could look after the helpers itself. Then no program would need `Files.Next`. But `AsyncIO` would have to import `AsyncIO.Files`, so every
+    program would hold the code for files.
+- `Process.Children` and the crews of @oberon/workers keep their handles to themselves, so a task can wait only for a child of `Host.Workers` or
+  `Host.Children`. A bridge as in `Net.UDP` (`Watch`, `Modify`, `Unwatch`) would open them without showing the handle.
+- A handle does not say which one it is. So a second task on one stream costs a search, also when the first one has ended and its stream is still
+  watched. If `Host.Events` could say, without asking the system, whether a socket is in the set, for what and with which cookie, the cookie would name
+  the place, and the search would go. `AwaitRead` on the same stream could then leave it in the set too, as `AwaitAgain` does.
+- Many events for one call of the system. `Next` stops looking when it is once around (LIMITS.md); with many events that has to be thought through anew.

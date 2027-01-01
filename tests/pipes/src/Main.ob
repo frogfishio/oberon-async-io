@@ -1,0 +1,217 @@
+(* Waits for pipes to a child, which is this program again, and for the child itself. No socket is opened.
+   Every wait has a limit, so a mistake ends the test and does not hang it. *)
+MODULE Main;
+IMPORT Async, AsyncIO, E := Host.Events, W := Host.Workers, C := Host.Console, Process;
+CONST Second = 1000; Brief = 200; Ok = 0; End = 1; Pending = 3; Closed = 5;   (* what the host says *)
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; step: Async.Step; program: STRING; child, out, in: E.Handle; born: INTEGER; big: ARRAY 65536 OF BYTE;
+
+(* The child: "echo" sends back what it gets and ends with 7 when there is no more, "brief" reads nothing and ends with 5 after Brief milliseconds,
+   "deaf" reads nothing and waits to be killed. *)
+PROCEDURE Echo;
+VAR n, m, some: INTEGER;
+BEGIN
+  WHILE C.ReadSome(big, 0, LEN(big), n) = Ok DO
+    m := 0; WHILE m < n DO ASSERT(C.WriteSome(1, big, m, n - m, some) = Ok); INC(m, some) END
+  END
+END Echo;
+
+PROCEDURE Start(context: INTEGER; VAR out: Async.Step);
+VAR task: INTEGER;
+BEGIN
+  ASSERT(Async.Spawn(tasks, context, task) = Async.Ok); ASSERT(AsyncIO.Next(poller, tasks, 0, out) = Async.Ok);
+  ASSERT((out.id = task) & (out.context = context))
+END Start;
+
+PROCEDURE Done(ended: Async.Step);
+VAR result: Async.Result;
+BEGIN ASSERT(Async.Complete(tasks, ended, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(tasks, ended.id, result) = Async.Ok)
+END Done;
+
+PROCEDURE Quiet;
+BEGIN ASSERT(AsyncIO.Next(poller, tasks, 0, step) = Async.Empty)
+END Quiet;
+
+PROCEDURE Expect(VAR task: Async.Step; context, outcome, value: INTEGER);
+BEGIN
+  ASSERT(AsyncIO.Next(poller, tasks, 5 * Second, step) = Async.Ok);
+  ASSERT((step.id = task.id) & (step.context = context)); ASSERT(step.outcome = outcome); ASSERT(step.value = value); task := step
+END Expect;
+
+PROCEDURE Spawn(argument: STRING);
+BEGIN born := AsyncIO.Now(); ASSERT(W.Spawn(child, out, in, program, argument) = Ok)
+END Spawn;
+
+(* The child was named as ended. Its status can come a moment later. Then this task waits again, as README.md says, but not for long. *)
+PROCEDURE Collect(VAR task: Async.Step; status: INTEGER);
+VAR rc, code, until: INTEGER;
+BEGIN
+  until := AsyncIO.Later(Second); rc := W.Reap(child, code);
+  WHILE rc = Pending DO
+    ASSERT(AsyncIO.Now() < until); ASSERT(AsyncIO.AwaitReadable(poller, tasks, task, child, until, 99) = Async.Ok); Expect(task, 99, Async.Succeeded, 0);
+    rc := W.Reap(child, code)
+  END;
+  ASSERT(rc = Ok); ASSERT(code = status)
+END Collect;
+
+(* The end of "brief" is named now. It cannot have ended before its time. *)
+PROCEDURE Over;
+BEGIN ASSERT(AsyncIO.Now() - born >= (Brief - 5) * 1000000)
+END Over;
+
+(* Nobody can write to a child. macOS says so at once. On Linux this is TRUE: the task waits, until the child has ended. *)
+PROCEDURE Vain(task: Async.Step): BOOLEAN;
+VAR status: INTEGER;
+BEGIN status := AsyncIO.AwaitWritable(poller, tasks, task, child, AsyncIO.Never, 9); ASSERT((status = Async.Ok) OR (status = AsyncIO.Broken))
+RETURN status = Async.Ok
+END Vain;
+
+(* A task that waits to read, one that waits to write, and one that waits for the end of the child. *)
+PROCEDURE Pipes;
+VAR reader, writer, watcher, other: Async.Step; copy, never: E.Handle; some: ARRAY 9 OF BYTE; n, code: INTEGER;
+BEGIN
+  Spawn("echo"); copy := out;
+  Start(1, watcher); ASSERT(AsyncIO.AwaitReadable(poller, tasks, watcher, child, AsyncIO.Never, 11) = Async.Ok);
+  Start(2, reader); ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, out, AsyncIO.Never, 12) = Async.Ok); Quiet;
+  Start(4, other); ASSERT(AsyncIO.AwaitReadable(poller, tasks, other, copy, AsyncIO.Never, 9) = AsyncIO.Busy);
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, other, never, AsyncIO.Never, 9) = AsyncIO.Gone);
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, other, copy, 100, 9) = Async.Invalid);   (* milliseconds instead of a time *)
+  IF Vain(other) THEN ASSERT(AsyncIO.Stop(poller, tasks, other.id) = Async.Ok); Expect(other, 9, Async.Cancelled, 0) END;
+  (* The wrong end of a pipe would never be ready. Nothing is read or written to find out. *)
+  ASSERT(AsyncIO.AwaitWritable(poller, tasks, other, copy, AsyncIO.Never, 9) = AsyncIO.Broken);
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, other, in, AsyncIO.Never, 9) = AsyncIO.Broken); Done(other);
+  Start(3, writer); ASSERT(AsyncIO.AwaitWritable(poller, tasks, writer, in, AsyncIO.Later(5000), 13) = Async.Ok);
+  Expect(writer, 13, Async.Succeeded, 0); some[0] := 42; some[1] := 43; ASSERT(W.WriteSome(in, some, 0, 2, n) = Ok); ASSERT(n = 2);
+  ASSERT(Async.Suspend(tasks, writer, 0) = Async.Ok);
+  Expect(reader, 12, Async.Succeeded, 0); ASSERT(W.ReadSome(out, some, 5, 1, n) = Ok); ASSERT((n = 1) & (some[5] = 42));
+  (* Something is left, so it comes at once. Then a limit. *)
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, copy, AsyncIO.Later(5000), 14) = Async.Ok); Expect(reader, 14, Async.Succeeded, 0);
+  ASSERT(W.ReadSome(out, some, 5, 4, n) = Ok); ASSERT((n = 1) & (some[5] = 43));
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, out, AsyncIO.Later(5), 15) = Async.Ok); Expect(reader, 15, Async.Failed, AsyncIO.TimedOut);
+  (* The child lives. A lot has happened since its task began to wait, but nothing for that one. *)
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, out, AsyncIO.Never, 16) = Async.Ok); ASSERT(AsyncIO.Next(poller, tasks, 50, step) = Async.Empty);
+  ASSERT(W.Reap(child, code) = Pending);
+  (* The child ends. Its output says so, and so does the child. *)
+  ASSERT(W.Close(in) = Ok);
+  FOR n := 1 TO 2 DO
+    ASSERT(AsyncIO.Next(poller, tasks, 5 * Second, step) = Async.Ok); ASSERT(step.outcome = Async.Succeeded);
+    IF step.id = reader.id THEN ASSERT(step.context = 16); reader := step; ASSERT(W.ReadSome(out, some, 0, 9, code) = End);
+      ASSERT(AsyncIO.AwaitWritable(poller, tasks, reader, out, AsyncIO.Never, 9) = AsyncIO.Broken); Done(reader)
+    ELSE ASSERT((step.id = watcher.id) & (step.context = 11)); watcher := step
+    END
+  END;
+  Collect(watcher, 7); Done(watcher);
+  Start(1, other); ASSERT(AsyncIO.AwaitReadable(poller, tasks, other, child, AsyncIO.Never, 9) = AsyncIO.Gone); Done(other);   (* It was collected. *)
+  ASSERT(W.Close(out) = Ok); Quiet
+END Pipes;
+
+(* Pipes and children that go away while a task waits. *)
+PROCEDURE Lost;
+VAR reader, writer, watcher, other: Async.Step; gone: E.Handle; n, code: INTEGER; waits: BOOLEAN; result: Async.Result;
+BEGIN
+  Spawn("deaf"); REPEAT code := W.WriteSome(in, big, 0, LEN(big), n) UNTIL code # Ok; ASSERT(code = Pending);
+  Start(1, watcher); ASSERT(AsyncIO.AwaitReadable(poller, tasks, watcher, child, AsyncIO.Never, 11) = Async.Ok);
+  Start(2, reader); ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, in, AsyncIO.Never, 9) = AsyncIO.Broken);   (* full *)
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, out, AsyncIO.Never, 12) = Async.Ok);
+  Start(3, writer); ASSERT(AsyncIO.AwaitWritable(poller, tasks, writer, in, AsyncIO.Never, 13) = Async.Ok);
+  Quiet; ASSERT(W.Close(out) = Ok); Expect(reader, 12, Async.Failed, AsyncIO.Gone); Done(reader);   (* closed here *)
+  ASSERT(AsyncIO.Stop(poller, tasks, watcher.id) = Async.Ok); Expect(watcher, 11, Async.Cancelled, 0);
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, watcher, child, AsyncIO.Never, 14) = Async.Ok); Quiet;
+  ASSERT(W.Kill(child) = Ok); REPEAT code := W.Reap(child, n) UNTIL code # Pending; ASSERT((code = Ok) & (n = 256 + 9));   (* somebody else collects it *)
+  FOR n := 1 TO 2 DO
+    ASSERT(AsyncIO.Next(poller, tasks, 5 * Second, step) = Async.Ok);
+    IF step.id = writer.id THEN   (* The other side is closed, and the next write says so. *)
+      ASSERT((step.context = 13) & (step.outcome = Async.Succeeded)); ASSERT(W.WriteSome(in, big, 0, 1, code) = Closed);
+      ASSERT(AsyncIO.AwaitReadable(poller, tasks, step, in, AsyncIO.Never, 9) = AsyncIO.Broken)
+    ELSE ASSERT((step.id = watcher.id) & (step.context = 14) & (step.outcome = Async.Failed) & (step.value = AsyncIO.Gone))
+    END;
+    Done(step)
+  END;
+  ASSERT(W.Close(in) = Ok); Quiet;
+  (* A child that has ended before anybody waits, and a task that is cancelled. *)
+  Spawn("deaf"); ASSERT(W.Kill(child) = Ok); Start(1, watcher);
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, watcher, child, AsyncIO.Later(5000), 2) = Async.Ok); Expect(watcher, 2, Async.Succeeded, 0);
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, watcher, child, AsyncIO.Later(5000), 3) = Async.Ok); Expect(watcher, 3, Async.Succeeded, 0);   (* still *)
+  IF Vain(watcher) THEN Expect(watcher, 9, Async.Failed, AsyncIO.Broken) END; Collect(watcher, 256 + 9);   (* That took no status away. *)
+  ASSERT(AsyncIO.AwaitWritable(poller, tasks, watcher, in, AsyncIO.Never, 4) = Async.Ok); ASSERT(Async.Cancel(tasks, watcher.id) = Async.Ok);
+  ASSERT(Async.Take(tasks, watcher.id, result) = Async.Ok); Quiet; ASSERT(W.Close(in) = Ok); ASSERT(W.Close(out) = Ok); Quiet;
+  (* It ends while one task waits for that and another one waits to write to it. Both are told, and the status is there, once. *)
+  Spawn("deaf"); Start(1, watcher); ASSERT(AsyncIO.AwaitReadable(poller, tasks, watcher, child, AsyncIO.Later(5000), 2) = Async.Ok);
+  Start(2, other); waits := Vain(other); IF ~waits THEN Done(other) END; Quiet; ASSERT(W.Kill(child) = Ok);
+  IF waits THEN Expect(other, 9, Async.Failed, AsyncIO.Broken); Done(other) END; Expect(watcher, 2, Async.Succeeded, 0); gone := child; Collect(watcher, 256 + 9);
+  ASSERT(W.Reap(gone, code) = Closed); Done(watcher); ASSERT(W.Close(in) = Ok); ASSERT(W.Close(out) = Ok); Quiet
+END Lost;
+
+(* The reading end of the pipe is closed. A new wait to write is accepted and ends at once: the next write says what happened. Those that wait for the
+   output, for the child and for the time go on, too, although the pipe is ready again and again. *)
+PROCEDURE Unread(full: BOOLEAN);
+VAR writer, watcher, reader, sleeper: Async.Step; n, code, i, until: INTEGER;
+BEGIN
+  Start(1, sleeper); ASSERT(AsyncIO.Sleep(poller, tasks, sleeper, 20, 15) = Async.Ok);
+  Start(2, watcher); ASSERT(AsyncIO.AwaitReadable(poller, tasks, watcher, child, AsyncIO.Never, 13) = Async.Ok); Expect(watcher, 13, Async.Succeeded, 0);
+  Done(watcher);
+  Start(3, reader); ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, out, AsyncIO.Never, 14) = Async.Ok); Expect(reader, 14, Async.Succeeded, 0);
+  Done(reader);
+  Start(4, writer); IF full THEN REPEAT code := W.WriteSome(in, big, 0, LEN(big), n) UNTIL code # Ok; ASSERT(code = Closed) END;
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, writer, in, AsyncIO.Never, 9) = AsyncIO.Broken);
+  ASSERT(AsyncIO.AwaitWritable(poller, tasks, writer, in, AsyncIO.Never, 11) = Async.Ok); until := AsyncIO.Later(5000); i := 11;
+  REPEAT
+    ASSERT(AsyncIO.Next(poller, tasks, 5 * Second, step) = Async.Ok); ASSERT(AsyncIO.Now() < until);
+    IF step.id = sleeper.id THEN ASSERT(step.context = 15); Done(step); sleeper.id := 0
+    ELSE
+      ASSERT((step.id = writer.id) & (step.context = i) & (step.outcome = Async.Succeeded)); ASSERT(W.WriteSome(in, big, 0, 1, n) = Closed); INC(i);
+      IF sleeper.id = 0 THEN Done(step); writer.id := 0
+      ELSIF ODD(i) THEN ASSERT(AsyncIO.AwaitWritable(poller, tasks, step, in, AsyncIO.Never, i) = Async.Ok)
+      ELSE ASSERT(AsyncIO.AwaitAgain(poller, tasks, step, AsyncIO.Never, i) = Async.Ok)
+      END
+    END
+  UNTIL writer.id = 0;
+  Quiet
+END Unread;
+
+(* The child has ended before anybody waits. *)
+PROCEDURE Ended(full: BOOLEAN);
+VAR code: INTEGER; watcher: Async.Step;
+BEGIN
+  Spawn("brief"); IF full THEN REPEAT UNTIL W.WriteSome(in, big, 0, LEN(big), code) # Ok END;
+  Start(9, watcher); ASSERT(AsyncIO.AwaitReadable(poller, tasks, watcher, child, AsyncIO.Later(5000), 1) = Async.Ok); Expect(watcher, 1, Async.Succeeded, 0);
+  Over; Done(watcher); Unread(full); Start(9, watcher); Collect(watcher, 5); Done(watcher);
+  Start(1, watcher); ASSERT(AsyncIO.AwaitWritable(poller, tasks, watcher, in, AsyncIO.Never, 1) = Async.Ok); Expect(watcher, 1, Async.Succeeded, 0);
+  ASSERT(W.Close(in) = Ok); ASSERT(AsyncIO.AwaitWritable(poller, tasks, watcher, in, AsyncIO.Never, 1) = AsyncIO.Gone); Done(watcher);
+  ASSERT(W.Close(out) = Ok); Quiet
+END Ended;
+
+(* The child ends by itself while tasks wait to write, to read and for its end. All three go on, and one that has nothing to do with it as well. *)
+PROCEDURE Ending;
+VAR writer, watcher, reader, sleeper, other: Async.Step; n, code, seen: INTEGER;
+BEGIN
+  Spawn("brief"); REPEAT code := W.WriteSome(in, big, 0, LEN(big), n) UNTIL code # Ok; ASSERT(code = Pending);
+  Start(1, writer); ASSERT(AsyncIO.AwaitWritable(poller, tasks, writer, in, AsyncIO.Never, 1) = Async.Ok);
+  Start(5, other); ASSERT(AsyncIO.AwaitWritable(poller, tasks, other, in, AsyncIO.Never, 9) = AsyncIO.Busy);
+  ASSERT(AsyncIO.AwaitReadable(poller, tasks, other, in, AsyncIO.Never, 9) = AsyncIO.Broken); Done(other);
+  Start(2, watcher); ASSERT(AsyncIO.AwaitReadable(poller, tasks, watcher, child, AsyncIO.Never, 2) = Async.Ok);
+  Start(3, reader); ASSERT(AsyncIO.AwaitReadable(poller, tasks, reader, out, AsyncIO.Never, 4) = Async.Ok);
+  Start(4, sleeper); ASSERT(AsyncIO.Sleep(poller, tasks, sleeper, 10, 8) = Async.Ok);
+  FOR n := 1 TO 4 DO
+    ASSERT(AsyncIO.Next(poller, tasks, 5 * Second, step) = Async.Ok); ASSERT((step.outcome = Async.Succeeded) OR (step.id = sleeper.id)); IF step.id = watcher.id THEN Over END; INC(seen, step.context); Done(step)
+  END;
+  ASSERT(seen = 15); ASSERT(W.WriteSome(in, big, 0, 1, n) = Closed); Start(5, other); Collect(other, 5); Done(other);
+  ASSERT(W.Close(in) = Ok); ASSERT(W.Close(out) = Ok); Quiet
+END Ending;
+
+PROCEDURE main(): INTEGER;
+VAR what: STRING; set: E.Handle; status, key, flags: INTEGER;
+BEGIN
+  status := 0;
+  IF Process.Argument(0, what) # Process.Ok THEN
+    ASSERT(Process.ProgramName(program) = Process.Ok);
+    ASSERT(Async.Open(tasks, 10) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+    Pipes; Lost; Ended(FALSE); Ended(TRUE); Ending;
+    ASSERT(AsyncIO.Close(poller, tasks) = Async.Ok)
+  ELSIF what = "echo" THEN Echo; status := 7
+  ELSIF what = "brief" THEN ASSERT(E.Create(set) = Ok); status := E.Wait(set, Brief, key, flags); status := 5
+  ELSE ASSERT(E.Create(set) = Ok); status := E.Wait(set, 30000, key, flags)   (* It is killed long before. *)
+  END
+RETURN status
+END main;
+END Main.

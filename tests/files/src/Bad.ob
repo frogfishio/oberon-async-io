@@ -1,0 +1,179 @@
+(* Helpers that do not do what they should. A helper looks into the file `role` of the current folder. If there is one, it behaves as that says. *)
+MODULE Bad;
+IMPORT Async, AsyncIO, Files := AsyncIO.Files, Frames := AsyncIO.Files.Frames, F := IO.Files, IO, C := Host.Console, Kit, Text;
+
+VAR poller: AsyncIO.Poller;   (* never opened *)
+
+PROCEDURE Asked*(): BOOLEAN;
+RETURN Files.IsHelper() & Kit.Exists("role")
+END Asked;
+
+PROCEDURE Out(data: ARRAY OF BYTE; count: INTEGER);
+VAR at, n: INTEGER;
+BEGIN WHILE at < count DO ASSERT(C.WriteSome(1, data, at, count - at, n) = 0); INC(at, n) END
+END Out;
+
+PROCEDURE In(VAR data: ARRAY OF BYTE; count: INTEGER): BOOLEAN;
+VAR at, n, rc: INTEGER;
+BEGIN WHILE (at < count) & (rc = 0) DO rc := C.ReadSome(data, at, count - at, n); INC(at, n) END
+RETURN at = count
+END In;
+
+PROCEDURE Frame(kind, id, a, b, length: INTEGER);
+VAR h: Frames.Header;
+BEGIN Frames.Put(h, kind, id, a, b, length); Out(h, Frames.Size)
+END Frame;
+
+PROCEDURE Behave*(): INTEGER;
+VAR role: BYTES; report: F.Report; h: Frames.Header; f: Frames.Frame; body: ARRAY 70000 OF BYTE; files: Files.Helpers; other: Async.Runtime; i: INTEGER; stay, again: BOOLEAN;
+BEGIN
+  ASSERT(F.ReadAll(Kit.At("role"), 100, role, report) = IO.Ok); Kit.Mark("starts");   (* each start leaves a byte *)
+  IF role = BYTES("ends"::bytes) THEN (* at once *)
+  ELSIF role = BYTES("ends-later"::bytes) THEN Kit.Pause(300)
+  ELSIF role = BYTES("prints"::bytes) THEN Kit.Say("Welcome to this program, which is about to begin its work"); stay := TRUE
+  ELSIF role = BYTES("forgot"::bytes) THEN ASSERT(Async.Open(other, 5) = Async.Ok); IF Files.Open(files, poller, other, 1) # Files.InHelper THEN Kit.Mark("opened") END
+  ELSIF role = BYTES("late-noise"::bytes) THEN
+    Frame(Frames.Hello, 0, 0, 0, 0); ASSERT(In(h, Frames.Size)); Kit.Mark("got"); Kit.Pause(Kit.Second);
+    Out(body, Frames.Size); Kit.Mark("sent"); stay := TRUE   (* as long as a header, so that nothing is left to read *)
+  ELSIF role = BYTES("silent"::bytes) THEN stay := In(body, LEN(body))   (* until the program closes the pipe *)
+  ELSIF role = BYTES("pieces"::bytes) THEN
+    Frame(Frames.Hello, 0, 0, 0, 0);
+    WHILE In(h, Frames.Size) & Frames.Get(h, f) & In(body, f.length) DO
+      Kit.Mark("got"); Kit.Pause(Kit.Second); FOR i := 1 TO 250 DO Frame(Frames.Data, f.id, 0, 0, 10); Out(body, 10) END;
+      FOR i := 0 TO Frames.ReportSize - 1 DO body[i] := 0 END; Frame(Frames.Answer, f.id, 0, 2500, Frames.ReportSize); Out(body, Frames.ReportSize); Kit.Mark("sent")
+    END
+  ELSE
+    Frame(Frames.Hello, 0, 0, 0, 0);
+    again := TRUE;
+    WHILE again & In(h, Frames.Size) & Frames.Get(h, f) & In(body, f.length) & ((f.kind < Frames.Replace) OR In(body, f.b)) DO
+      again := FALSE; stay := TRUE;
+      IF role = BYTES("wrong-id"::bytes) THEN Frame(Frames.Answer, f.id + 1, 0, 0, Frames.ReportSize); Out(body, Frames.ReportSize)
+      ELSIF role = BYTES("hello-again"::bytes) THEN Frame(Frames.Hello, 0, 0, 0, 0)
+      ELSIF role = BYTES("too-much"::bytes) THEN Frame(Frames.Data, f.id, 0, 0, 11); Out(body, 11)
+      ELSIF role = BYTES("wrong-count"::bytes) THEN Frame(Frames.Data, f.id, 0, 0, 5); Out(body, 5); Frame(Frames.Answer, f.id, 0, 6, Frames.ReportSize); Out(body, Frames.ReportSize)
+      ELSIF role = BYTES("noise"::bytes) THEN Kit.Say("This text is longer than a header and is no message at all")
+      ELSIF role = BYTES("unknown"::bytes) THEN   (* IO.Files does not know which content is there. So it answers each job. *)
+        again := TRUE; stay := FALSE; FOR i := 0 TO Frames.ReportSize - 1 DO body[i] := 0 END; body[15] := F.Other; body[39] := F.Unknown; Frame(Frames.Answer, f.id, IO.Failed, 0, Frames.ReportSize); Out(body, Frames.ReportSize)
+      ELSIF role = BYTES("half"::bytes) THEN Frame(Frames.Data, f.id, 0, 0, 10); Out(body, 9); stay := FALSE
+      ELSIF role = BYTES("cut"::bytes) THEN Out(h, 39); stay := FALSE
+      ELSE ASSERT(FALSE)
+      END
+    END
+  END;
+  IF stay THEN Kit.Pause(Kit.Patience + 20 * Kit.Second) END   (* so that only its program can end it in time *)
+RETURN 3
+END Behave;
+
+PROCEDURE Role(name: STRING);
+BEGIN Kit.Write("role", Text.Encode(name)); Kit.Remove("starts")
+END Role;
+
+(* A read and a write with such a helper. *)
+PROCEDURE Both(role: STRING; read, write: INTEGER);
+VAR t: Async.Step;
+BEGIN
+  Role(role); Kit.Open(1); Kit.Start(t);
+  ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, Kit.At("x"), 0, 10, Kit.Later(), 1) = Async.Ok); Kit.Expect(t, 1, Async.Failed, read);
+  ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, t, Kit.At("x"), BYTES("abc"::bytes), Files.Quick, Kit.Later(), 2) = Async.Ok); Kit.Expect(t, 2, Async.Failed, write);
+  Kit.End(t); Kit.Close; ASSERT(~Kit.Exists("x"))
+END Both;
+
+(* No helper gets ready. The jobs end soon, and the program does not start one after another for ever. *)
+PROCEDURE Never(role: STRING);
+VAR t: Async.Step; i: INTEGER;
+BEGIN
+  Role(role); Kit.Open(2); Kit.Start(t);
+  FOR i := 1 TO 20 DO
+    ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, Kit.At("x"), 0, 10, Kit.Later(), i) = Async.Ok); Kit.Expect(t, i, Async.Failed, Files.NoHelper)
+  END;
+  Kit.Remove("role"); ASSERT(Kit.Size("starts") <= 20);   (* restarts *)
+  ASSERT(AsyncIO.Sleep(Kit.it.poller, Kit.it.tasks, t, 1100, 50) = Async.Ok); Kit.Expect(t, 50, 0, 0);
+  ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, t, Kit.At("good"), BYTES("abc"::bytes), Files.Quick, Kit.Later(), 2) = Async.Ok);
+  Kit.Expect(t, 2, Async.Succeeded, 3); Kit.Remove("good");   (* later it is tried again *)
+  Kit.End(t); Kit.Close
+END Never;
+
+(* A helper that never gets ready. `later`: it is started for the first job, because the one that Open has started has ended. *)
+PROCEDURE Mute(VAR t: Async.Step; later: BOOLEAN);
+BEGIN
+  IF later THEN Role("ends") ELSE Role("silent") END; Kit.Open(1); Kit.Start(t); Kit.Until("starts", 1);
+  IF later THEN Kit.Park(t); Kit.Quiet(500); Kit.Resume(t); Role("silent") END
+END Mute;
+
+(* A job whose deadline comes before the helper is ready was never handed over, so it is certain that nothing was written. *)
+PROCEDURE Silent;
+VAR t: Async.Step; round: INTEGER;
+BEGIN
+  FOR round := 0 TO 1 DO
+    Mute(t, round = 1); ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, t, Kit.At("x"), BYTES("abc"::bytes), Files.Quick, AsyncIO.Later(200), 1) = Async.Ok);
+    Kit.Expect(t, 1, Async.Failed, AsyncIO.TimedOut); Kit.End(t); Kit.Close; ASSERT(~Kit.Exists("x"))
+  END
+END Silent;
+
+(* In the end another one is started in its place. This takes a while, so run.capt runs it apart. *)
+PROCEDURE Slow*(later: BOOLEAN);
+VAR t: Async.Step; limit: INTEGER;
+BEGIN
+  Mute(t, later); limit := AsyncIO.Later(70 * Kit.Second);
+  ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, t, Kit.At("x"), BYTES("abc"::bytes), Files.Quick, AsyncIO.Never, 1) = Async.Ok);
+  WHILE Kit.Size("starts") < 1 DO Kit.Quiet(5) END; Kit.Quiet(5 * Kit.Second); ASSERT(Kit.Size("starts") = 1);   (* It gets some time first. *)
+  Kit.Remove("role"); REPEAT ASSERT(AsyncIO.Now() < limit) UNTIL Files.Next(Kit.it.files, Kit.it.poller, Kit.it.tasks, Kit.Second, t) = Async.Ok;
+  ASSERT((t.outcome = Async.Succeeded) & (t.value = 3)); Kit.End(t); Kit.Close; ASSERT(Kit.Holds("x", BYTES("abc"::bytes))); Kit.Remove("x")
+END Slow;
+
+(* An answer in very many small pieces, all of them there already. *)
+PROCEDURE Pieces;
+VAR t: Async.Step; r: Files.Result; round, deadline: INTEGER;
+BEGIN
+  Role("pieces"); Kit.Open(1); Kit.Start(t);
+  FOR round := 1 TO 2 DO
+    (* First without a deadline: Next comes back when its time is over, although the helper has more to say. Then the deadline is over: all of it counts. *)
+    deadline := AsyncIO.Never; IF round = 2 THEN deadline := AsyncIO.Later(5 * Kit.Second) END;
+    ASSERT(Files.ReadAll(Kit.it.files, Kit.it.tasks, t, Kit.At("x"), 100000, deadline, 1) = Async.Ok);
+    WHILE Kit.Size("got") < round DO Kit.Quiet(5) END; Kit.Until("sent", round);
+    IF round = 1 THEN Kit.Quiet(0) ELSE WHILE AsyncIO.Now() < deadline DO Kit.Pause(20) END END;
+    Kit.Expect(t, 1, Async.Succeeded, 2500); ASSERT(Files.Take(Kit.it.files, t, r) = Async.Ok); ASSERT(LEN(r.data) = 2500)
+  END;
+  Kit.End(t); Kit.Close; Kit.Remove("got"); Kit.Remove("sent")
+END Pieces;
+
+(* At the deadline the helper has sent something that is no answer, all of that is read, and then it says nothing more. Another one does the next job. *)
+PROCEDURE LateNoise;
+VAR t, other: Async.Step; deadline: INTEGER;
+BEGIN
+  Role("late-noise"); Kit.Open(1); Kit.Start(t); deadline := AsyncIO.Later(5 * Kit.Second);
+  ASSERT(Files.Read(Kit.it.files, Kit.it.tasks, t, Kit.At("x"), 0, 10, deadline, 1) = Async.Ok);
+  WHILE Kit.Size("got") < 1 DO Kit.Quiet(5) END; Kit.Until("sent", 1); WHILE AsyncIO.Now() < deadline DO Kit.Pause(20) END;
+  Kit.Start(other); Kit.End(other);   (* Its turn comes before the poller looks at the pipe again. *)
+  Kit.Expect(t, 1, Async.Failed, AsyncIO.TimedOut); Kit.Remove("role");
+  ASSERT(Files.Append(Kit.it.files, Kit.it.tasks, t, Kit.At("good"), BYTES("abc"::bytes), Files.Quick, Kit.Later(), 2) = Async.Ok);
+  Kit.Expect(t, 2, Async.Succeeded, 3); Kit.Remove("good"); Kit.End(t); Kit.Close; Kit.Remove("got"); Kit.Remove("sent")
+END LateNoise;
+
+(* Every wrong byte of a header is noticed where it matters, and nothing traps. *)
+PROCEDURE Format;
+VAR h, g: Frames.Header; f: Frames.Frame; i, b: INTEGER; ok: BOOLEAN;
+BEGIN
+  Frames.Put(h, Frames.Replace, 1, 1, 3, 4); ASSERT(Frames.Get(h, f)); ASSERT((f.kind = Frames.Replace) & (f.id = 1) & (f.a = 1) & (f.b = 3) & (f.length = 4));
+  FOR i := 0 TO Frames.Size - 1 DO
+    FOR b := 0 TO 255 DO
+      g := h; g[i] := b; f.id := 99; ok := Frames.Get(g, f); IF ~ok THEN ASSERT(f.id = 99) END;
+      IF (i < 5) OR (i = 6) OR (i = 7) THEN ASSERT(ok = (b = h[i]))
+      ELSIF (i = 8) OR (i = 24) THEN ASSERT(ok = (b < 128))
+      ELSIF (i >= 32) & (i < 38) THEN ASSERT(ok = (b = 0))   (* the length of a path *)
+      END
+    END
+  END;
+  Frames.Put(h, Frames.Data, 1, 0, 0, 0); ASSERT(~Frames.Get(h, f)); Frames.Put(h, Frames.Data, 1, 0, 0, 65537); ASSERT(~Frames.Get(h, f));
+  Frames.Put(h, Frames.Append, 1, 0, 65537, 1); ASSERT(~Frames.Get(h, f)); Frames.Put(h, Frames.Answer, 1, 0, 0, 47); ASSERT(~Frames.Get(h, f))
+END Format;
+
+PROCEDURE All*;
+BEGIN
+  Format;
+  Both("wrong-id", Files.Lost, Files.Uncertain); Both("hello-again", Files.Lost, Files.Uncertain); Both("too-much", Files.Lost, Files.Uncertain);
+  Both("wrong-count", Files.Lost, Files.Uncertain); Both("noise", Files.Lost, Files.Uncertain); Both("half", Files.Lost, Files.Uncertain);
+  Both("cut", Files.Lost, Files.Uncertain); Both("unknown", Files.Uncertain, Files.Uncertain); Silent; Pieces; LateNoise;
+  Never("ends"); Never("prints"); Never("forgot"); ASSERT(~Kit.Exists("opened")); Kit.Remove("starts")
+END All;
+END Bad.

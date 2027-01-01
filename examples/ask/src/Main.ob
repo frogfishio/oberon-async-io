@@ -1,0 +1,59 @@
+(* Ask and answer over UDP, both in one program. Messages can get lost, so the server here leaves the first question without an answer.
+   The client hears nothing for half a second and asks again. *)
+MODULE Main;
+IMPORT Async, AsyncIO, IO, IP := Net.IP, UDP := Net.UDP, Console := IO.Console, Text;
+
+CONST Serve = 1; Ask = 2; Answered = 3; Patience = 500;   (* milliseconds *)
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; server, client: UDP.Socket; address: IP.Endpoint; asked, deadline: INTEGER;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Say;
+
+(* Take a question, send it back as the answer, and wait for the next one. *)
+PROCEDURE Answer(step: Async.Step);
+VAR question: ARRAY 100 OF BYTE; from: IP.Endpoint; n, status: INTEGER;
+BEGIN
+  status := UDP.ReceiveFrom(server, question, 0, LEN(question), from, n);
+  IF status = IO.Ok THEN INC(asked); IF asked > 1 THEN ASSERT(UDP.SendTo(server, from, question, 0, n) = IO.Ok) END
+  ELSE ASSERT(status = IO.WouldBlock)   (* a false alarm *)
+  END;
+  ASSERT(AsyncIO.AwaitMessage(poller, tasks, step, server, AsyncIO.Never, Serve) = Async.Ok)
+END Answer;
+
+PROCEDURE Send;
+BEGIN Say("I ask"); ASSERT(UDP.SendTo(client, address, "what?"::bytes, 0, 5) = IO.Ok); deadline := AsyncIO.Later(Patience)
+END Send;
+
+(* Ask, and wait for the answer until the deadline. *)
+PROCEDURE Talk(step: Async.Step);
+VAR answer: ARRAY 100 OF BYTE; from: IP.Endpoint; n, status: INTEGER;
+BEGIN
+  IF step.context = Ask THEN Send; ASSERT(AsyncIO.AwaitMessage(poller, tasks, step, client, deadline, Answered) = Async.Ok)
+  ELSIF step.outcome = Async.Failed THEN
+    ASSERT(step.value = AsyncIO.TimedOut); Say("no answer"); Send; ASSERT(AsyncIO.AwaitAgain(poller, tasks, step, deadline, Answered) = Async.Ok)
+  ELSE
+    status := UDP.ReceiveFrom(client, answer, 0, LEN(answer), from, n);
+    IF status = IO.Ok THEN Say("an answer of " + Text.FromInt(n) + " bytes"); ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+    ELSE   (* a false alarm; the deadline stays *)
+      ASSERT(status = IO.WouldBlock); ASSERT(AsyncIO.AwaitAgain(poller, tasks, step, deadline, Answered) = Async.Ok)
+    END
+  END
+END Talk;
+
+PROCEDURE main(): INTEGER;
+VAR any: IP.Endpoint; ip: IP.Address; port, asker, task: INTEGER; step: Async.Step; result: Async.Result;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:0", any)); ASSERT(UDP.Bind(server, any) = IO.Ok); ASSERT(UDP.Bind(client, any) = IO.Ok);
+  ASSERT(UDP.Port(server, port) = IO.Ok); IP.EndpointAddress(any, ip); ASSERT(IP.MakeEndpoint(ip, port, address));
+  ASSERT(Async.Open(tasks, 2) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+  ASSERT(Async.Spawn(tasks, Serve, task) = Async.Ok); ASSERT(Async.Spawn(tasks, Ask, asker) = Async.Ok);
+  WHILE Async.Take(tasks, asker, result) = Async.Empty DO
+    ASSERT(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok);
+    IF step.context = Serve THEN Answer(step) ELSE Talk(step) END
+  END;
+  ASSERT(result.outcome = Async.Succeeded)
+RETURN 0
+END main;
+END Main.

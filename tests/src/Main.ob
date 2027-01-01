@@ -330,6 +330,76 @@ BEGIN
   FOR i := 0 TO Pairs - 1 DO Close(ends[2 * i], ends[2 * i + 1]) END; Quiet
 END Crowd;
 
+(* Wait once more for what the task waited for last, without naming it. *)
+PROCEDURE Again;
+VAR a, b, c, d: TCP.Stream; s, t, u, old: Async.Step; r: Async.Result; k: INTEGER;
+BEGIN
+  Connect(a, b); Connect(c, d); Fill(c); Start(1, t);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, AsyncIO.Never, 2) = Async.Invalid);   (* It has not waited yet. *)
+  ASSERT(AsyncIO.AwaitRead(poller, tasks, t, a, AsyncIO.Never, 2) = Async.Ok); Quiet;
+  FOR k := 3 TO 9 DO
+    Send(b, k); Expect(t, k - 1, Async.Succeeded, 0); Receive(a, k);
+    ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, AsyncIO.Later(5000), k) = Async.Ok); Quiet   (* It is empty now. *)
+  END;
+  (* However the wait ends, it can begin again. *)
+  ASSERT(AsyncIO.Stop(poller, tasks, t.id) = Async.Ok); Expect(t, 9, Async.Cancelled, 0);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, 100, 2) = Async.Invalid);   (* no time *)
+  old := t; ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, AsyncIO.Later(5), 10) = Async.Ok); Expect(t, 10, Async.Failed, AsyncIO.TimedOut);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, old, AsyncIO.Never, 2) = Async.Invalid);   (* an old step *)
+  ASSERT(AsyncIO.Sleep(poller, tasks, t, 1, 11) = Async.Ok); ASSERT(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Ok); t := step;
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, AsyncIO.Never, 12) = Async.Ok); Provide(b, a); Expect(t, 12, Async.Succeeded, 0);
+  (* What is ready while nobody waits is not lost, wakes nobody, and does not keep the loop alive. *)
+  Park(t); ASSERT(AsyncIO.Next(poller, tasks, AsyncIO.Forever, step) = Async.Empty); Go(t);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, AsyncIO.Never, 13) = Async.Ok); Expect(t, 13, Async.Succeeded, 0); Receive(a, 1); Park(t);
+  (* Another task takes the same stream, by AwaitRead, and the first one is told. *)
+  Start(1, u); ASSERT(AsyncIO.AwaitRead(poller, tasks, u, a, AsyncIO.Never, 14) = Async.Ok); Go(t);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, AsyncIO.Never, 15) = AsyncIO.Busy); Park(t);
+  Send(b, 7); Expect(u, 14, Async.Succeeded, 0); Receive(a, 7); Park(u); Go(t);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, AsyncIO.Never, 15) = Async.Ok); Go(u);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, u, AsyncIO.Never, 16) = AsyncIO.Busy);
+  (* It moves to the other side of another stream, and that is what counts now. A reader and a writer do not mix. *)
+  ASSERT(AsyncIO.AwaitWrite(poller, tasks, u, c, AsyncIO.Never, 17) = Async.Ok); Start(1, s);
+  ASSERT(AsyncIO.AwaitRead(poller, tasks, s, c, AsyncIO.Never, 18) = Async.Ok); Quiet;
+  Room(d); ASSERT((step.id = u.id) & (step.context = 17)); u := step; Fill(c);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, u, AsyncIO.Never, 19) = Async.Ok); Quiet;
+  Room(d); ASSERT((step.id = u.id) & (step.context = 19)); End(step); Drain(d); Send(d, 5); Expect(s, 18, Async.Succeeded, 0); Receive(c, 5); End(s);
+  (* The place of a task that has ended goes to a new one, which has not waited yet. *)
+  FOR k := 1 TO 300 DO
+    Start(1, s); ASSERT(AsyncIO.AwaitAgain(poller, tasks, s, AsyncIO.Never, 2) = Async.Invalid);   (* nothing is inherited *)
+    ASSERT(AsyncIO.AwaitWrite(poller, tasks, s, a, AsyncIO.Never, 2) = Async.Ok); Expect(s, 2, Async.Succeeded, 0); End(s)
+  END;
+  (* The same stream in two pollers at once. *)
+  ASSERT(AsyncIO.Open(second) = Async.Ok); ASSERT(Async.Spawn(foreign, 1, k) = Async.Ok); ASSERT(AsyncIO.Next(second, foreign, 0, s) = Async.Ok);
+  ASSERT(AsyncIO.AwaitRead(second, foreign, s, a, AsyncIO.Never, 21) = Async.Ok); Provide(b, a); Expect(t, 15, Async.Succeeded, 0); Park(t);
+  ASSERT(AsyncIO.Next(second, foreign, 5 * Second, s) = Async.Ok); ASSERT(s.context = 21); Receive(a, 1);
+  ASSERT(AsyncIO.AwaitAgain(second, foreign, s, AsyncIO.Never, 22) = Async.Ok); ASSERT(AsyncIO.Close(second, foreign) = Async.Ok);
+  ASSERT(Async.Cancel(foreign, s.id) = Async.Ok); ASSERT(Async.Take(foreign, s.id, r) = Async.Ok);
+  (* The stream is closed, and its number goes to another one. That is not what the task waited for. *)
+  Go(t); ASSERT(TCP.Close(a) = IO.Ok); ASSERT(TCP.Close(b) = IO.Ok); Connect(a, b); Provide(b, a);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, AsyncIO.Never, 23) = AsyncIO.Gone); Park(t); Quiet; Go(t);
+  ASSERT(AsyncIO.AwaitAgain(poller, tasks, t, AsyncIO.Never, 23) = AsyncIO.Gone);   (* still *)
+  End(t); Close(a, b); Close(c, d); Quiet
+END Again;
+
+(* A stream that is always ready and always waited for again does not hold up another one, nor a sleeping task. *)
+PROCEDURE Ever;
+VAR a, b, c, d: TCP.Stream; t, u: Async.Step; turns, late: INTEGER; result: Async.Result; over: BOOLEAN;
+BEGIN
+  Connect(a, b); Connect(c, d); Provide(b, a);
+  Start(1, t); ASSERT(AsyncIO.AwaitRead(poller, tasks, t, a, AsyncIO.Never, 1) = Async.Ok);
+  Start(2, u); ASSERT(AsyncIO.AwaitRead(poller, tasks, u, c, AsyncIO.Never, 2) = Async.Ok);
+  turns := 0; late := AsyncIO.Later(5000); over := FALSE;
+  WHILE ~over DO
+    INC(turns); IF turns = 50 THEN Provide(d, c) END; ASSERT(turns # 1000);   (* the other stream never comes *)
+    ASSERT(AsyncIO.Next(poller, tasks, 0, step) = Async.Ok); ASSERT(AsyncIO.Now() < late);
+    IF step.context = 1 THEN ASSERT(AsyncIO.AwaitAgain(poller, tasks, step, AsyncIO.Never, 1) = Async.Ok)
+    ELSIF step.context = 2 THEN turns := 1000; ASSERT(AsyncIO.Sleep(poller, tasks, step, 1, 3) = Async.Ok)
+    ELSE over := TRUE; End(step)
+    END
+  END;
+  ASSERT(Async.Cancel(tasks, t.id) = Async.Ok); ASSERT(Async.Take(tasks, t.id, result) = Async.Ok); Close(a, b); Close(c, d); Quiet
+END Ever;
+
 (* Whoever still waits when the poller closes goes on, and everything can be opened again. *)
 PROCEDURE Ended;
 VAR a, b: TCP.Stream; t, u: Async.Step; r: Async.Result; k: INTEGER;
@@ -354,7 +424,7 @@ BEGIN
   ASSERT(IP.ParseEndpoint("127.0.0.1:0", here)); ASSERT(TCP.Listen(listener, here, 64) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok);
   IP.EndpointAddress(here, address); ASSERT(IP.MakeEndpoint(address, port, here));
   ASSERT(Async.Open(tasks, 200) = Async.Ok); ASSERT(Async.Open(foreign, 2) = Async.Ok);
-  Refused; Sides; Times; Lost; Moved; Many; Turns; Behind; Crowd; Ended;
+  Refused; Sides; Times; Lost; Moved; Many; Turns; Behind; Crowd; Again; Ever; Ended;
   ASSERT(TCP.CloseListener(listener) = IO.Ok)
 RETURN 0
 END main;

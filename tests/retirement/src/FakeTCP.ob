@@ -1,0 +1,39 @@
+(* What AsyncIO uses of Net.TCP, over Fake. *)
+MODULE FakeTCP;
+IMPORT Fake, IO, S := Net.Status;
+CONST Readable* = 1; Writable* = 2; Both* = 3;
+TYPE Listener* = RECORD handle*: Fake.Handle END; Stream* = RECORD handle*: Fake.Handle END;
+
+PROCEDURE Watch*(VAR events: Fake.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+RETURN S.FromHost(Fake.Add(events, stream.handle, interest, token))
+END Watch;
+
+PROCEDURE Modify*(VAR events: Fake.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+RETURN S.FromHost(Fake.Modify(events, stream.handle, interest, token))
+END Modify;
+
+PROCEDURE Unwatch*(VAR events: Fake.Handle; VAR stream: Stream): INTEGER;
+RETURN S.FromHost(Fake.Remove(events, stream.handle))
+END Unwatch;
+
+PROCEDURE WatchListener*(VAR events: Fake.Handle; VAR listener: Listener; token: INTEGER): INTEGER;
+RETURN S.FromHost(Fake.Add(events, listener.handle, Readable, token))
+END WatchListener;
+
+PROCEDURE UnwatchListener*(VAR events: Fake.Handle; VAR listener: Listener): INTEGER;
+RETURN S.FromHost(Fake.Remove(events, listener.handle))
+END UnwatchListener;
+
+(* Version 1.0.0 asks these two whether something is closed. *)
+PROCEDURE ReadSome*(VAR stream: Stream; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN ASSERT(count = 0); n := 0; IF Fake.Alive(stream.handle) THEN status := IO.Ok ELSE status := IO.Closed END
+RETURN status
+END ReadSome;
+
+PROCEDURE Port*(VAR listener: Listener; VAR port: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN port := 1; IF Fake.Alive(listener.handle) THEN status := IO.Ok ELSE status := IO.Closed END
+RETURN status
+END Port;
+END FakeTCP.

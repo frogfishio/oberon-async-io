@@ -1,0 +1,11 @@
+(* What a helper uses of IO.Directories. All names are files, but "pipe" is a pipe with a name. *)
+MODULE FakeDirectories;
+IMPORT D := IO.Directories;
+CONST Regular* = D.Regular; Link* = D.Link;
+TYPE Info* = D.Info;
+
+PROCEDURE Inspect*(path: STRING; VAR info: Info; VAR reason: INTEGER): INTEGER;
+BEGIN IF path = "pipe" THEN info.kind := D.Other ELSE info.kind := Regular END; reason := D.None
+RETURN 0
+END Inspect;
+END FakeDirectories.

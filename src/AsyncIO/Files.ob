@@ -1,0 +1,896 @@
+(*! Do tasks of AsyncIO also read or write files? Use this, or each of these calls stops all of them. A program without other tasks takes IO.Files of the
+    standard library. For work that computes, take @oberon/workers. *)
+(** Files that do not stop the loop. A few copies of the program, the helpers, do the work of IO.Files, and only the task that asked waits for it.
+
+    `main` must call Serve before it does or prints anything else, because a helper is started there:
+
+        IF ~Files.Serve() THEN
+          (* the program itself: Open the runtime, the poller and the helpers, and Close them at the end *)
+        END
+
+    From Open until Close, call Next from here. AsyncIO.Next says AsyncIO.Reserved meanwhile and does nothing. In a step, a task calls Read, ReadAll,
+    Replace or Append. It goes on with the new context, and Take gives what was read. If the job failed, the step has the outcome Async.Failed, and its
+    value is a reason of IO.Files, such as IO.Files.Missing, or one from here: TimedOut of AsyncIO, Lost, Uncertain or NoHelper. Explain puts it into words.
+
+    Jobs whose paths are the same text are done in the order in which they were asked for, except that several may read at once. Others are not ordered.
+    The calls return statuses of Async, or CannotStart, InHelper or NotServed, and change nothing unless it is Async.Ok, except that Next lets tasks go on. *)
+MODULE AsyncIO.Files;
+IMPORT Async, AsyncIO, Helper := AsyncIO.Files.Helper, Frames := AsyncIO.Files.Frames, IO, Files := IO.Files, Binary, Bytes, Managed := Bytes.Managed, Text,
+       H := Host.Workers, E := Host.Events, Children := Host.Children;
+
+CONST
+  (** For `durable`: the job ends when the system has the data. It survives the end of the program, but not always a loss of power. *)
+  Quick* = FALSE;
+  (** For `durable`: the job ends when the system says that the data is on the disk (fsync). On macOS the disk can still have it in a memory of its own. *)
+  Durable* = TRUE;
+  (** As the value of a step: the helper ended during the job. Nothing was written. *)
+  Lost* = 140;
+  (** As the value of a step: the job to write was handed over, and nobody knows whether it was done or still will be. Look at the file before you
+      write again. *)
+  Uncertain* = 141;
+  (** As the value of a step: no helper could be started, or none got ready. Nothing was done. Mostly `main` does something else before Serve. *)
+  NoHelper* = 142;
+  (** From Open: this program cannot be started once more, or its own file was not found: OpenWith can name it. From OpenWith: this file is not a program with
+      this module, such as a script, or cannot be read. Or standard input, output or error
+      is closed, and the system starts no helper then. *)
+  CannotStart* = 143;
+  (** From Open: this process is itself a helper. `main` must call Serve first. Or somebody started it with the argument of a helper. *)
+  InHelper* = 144;
+  (** From Open: Serve was not called in this process. A helper would run the whole program and open helpers of its own, so none is started. *)
+  NotServed* = 145;
+  (** The most helpers. *)
+  MaxHelpers* = 16;   (* LIMITS.md#file-helpers *)
+  (** The most jobs that wait or are being done. *)
+  MaxJobs* = 1024;   (* LIMITS.md#file-jobs *)
+  (** The most bytes of one Read or Append. *)
+  MaxPart* = Frames.Block;   (* LIMITS.md#file-block *)
+
+  HostOk = 0; Again = 3;
+  MaxMilliseconds = 2147483647;   (* LIMITS.md#most-milliseconds *)
+  Second = 1000000000;
+  StartLimit = 30000; Grace = 1000; MaxPause = 100; Soon = 2;   (* milliseconds; LIMITS.md#file-starts *)
+  MaxBarren = 5;   (* LIMITS.md#file-starts *)
+  Turns = 20;   (* LIMITS.md#file-turns *)
+  Readable = 1; Writable = 2;
+  Mine = -9223372036854775807;   (* the context of the tasks of this module *)
+
+  (* A helper. Absent: there is no process. Starting: it has not said Hello. Idle. Sending and Receiving: it has a job. Leaving: its pipes are closed, and
+     the system has not collected it yet. *)
+  Absent = 0; Starting = 1; Idle = 2; Sending = 3; Receiving = 4; Leaving = 5;
+
+TYPE
+  (** The helpers of a program. A new variable has none, until Open. A copy names the same ones. *)
+  Helpers* = RECORD id: INTEGER END;
+
+  (** What became of a job, in more detail than the step says.
+
+      `status`: IO.Ok, or what IO.Files returned. `report`: the report of IO.Files. For Replace, `report.publication` says which content is there now.
+      `bytes`: how many were read or written. After a failed Append, so many have come into the file all the same.
+      `data`: what was read, empty if the job failed or wrote. *)
+  Result* = RECORD status*, bytes*: INTEGER; report*: Files.Report; data*: BYTES END;
+
+  Job = POINTER TO JobNode;
+  JobNode = RECORD
+    kind, id, a, b: INTEGER;       (* as in Frames *)
+    path: STRING; name, body: BYTES;
+    task: INTEGER;                 (* who waits for it; 0 if nobody does any more *)
+    deadline: INTEGER; done: BOOLEAN;   (* the result is there, and the task is about to get it *)
+    result: Result;
+    before, next: Job;             (* in the row *)
+    peer: Job                      (* the next one with the same remainder in `asked` *)
+  END;
+  Row = RECORD first, last: Job END;
+
+  Blocks = POINTER TO RECORD in, out: ARRAY Frames.Block OF BYTE END;   (* LIMITS.md#file-block *)
+  Worker = RECORD
+    child, reader, writer: H.Handle; state, task: INTEGER;   (* the task of the runtime that looks after it *)
+    open: BOOLEAN;                 (* the two pipes *)
+    job: Job; io: Blocks;
+    sent, total, at, filled: INTEGER;   (* `sent` of `total` bytes of the job are gone. io.out holds `filled` bytes, and up to `at` they are gone *)
+    head: Frames.Header; got: INTEGER; frame: Frames.Frame; have: INTEGER;   (* `got` bytes of the header came, then `have` of the rest *)
+    foreign: BOOLEAN;              (* it talks nonsense, so nothing more is read *)
+    until: INTEGER;                (* while it is Starting or Leaving: when to kill it *)
+    killed: BOOLEAN;
+    wake, pause: INTEGER           (* when to look after it although the poller does not name it, or -1; how many milliseconds to wait the next time *)
+  END;
+
+  State = POINTER TO StateNode;
+  StateNode = RECORD
+    id, owner, count: INTEGER;     (* the runtime; how many helpers *)
+    program: STRING;
+    crew: ARRAY MaxHelpers OF Worker;
+    waiting, answered: Row;        (* not handed over yet; done, but the task has not gone on yet *)
+    current: Job;                  (* of the step that Next gave last *)
+    asked: ARRAY MaxJobs OF Job;   (* the first job of the tasks with this remainder. Here are those whose task has not gone on yet *)
+    jobs, lastJob: INTEGER;        (* how many there are *)
+    due: INTEGER;                  (* no job in `waiting` has an earlier deadline; -1 if none has any *)
+    key: AsyncIO.Key;              (* to the poller *)
+    barren, again: INTEGER;        (* how many helpers in a row ended before they did a job; when one may be tried after too many *)
+    next: State
+  END;
+
+(* Only this list holds pointers. A Helpers value is a number that is never given out again, so a copy can be asked after Close. *)
+VAR all: State; last: INTEGER; served: BOOLEAN;   (* Was Serve called? *)
+
+PROCEDURE Find(files: Helpers): State;
+VAR s: State;
+BEGIN
+  s := all; WHILE (s # NIL) & (s.id # files.id) DO s := s.next END
+RETURN s
+END Find;
+
+(* ---- Words ---- *)
+
+(** What a call returned, in words. For the value of a step take Explain. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Async.Full: s := "no room for another job, task or helper"
+  | CannotStart: s := "this program could not be started once more as a helper: its file was not found, or its standard input, output or error is closed"
+  | InHelper: s := "a helper cannot have helpers, nor a program with the argument of one: put all of main into IF ~Files.Serve() THEN ... END"
+  | NotServed: s := "Files.Serve was not called: put all of main into IF ~Files.Serve() THEN ... END, with Files.Open inside"
+  ELSE s := AsyncIO.Describe(status)
+  END
+RETURN s
+END Describe;
+
+(** What a step says about the job that the task waited for, in words. *)
+PROCEDURE Explain*(step: Async.Step): STRING;
+VAR s: STRING;
+BEGIN
+  IF (step.value = Uncertain) & (step.outcome # Async.Succeeded) THEN s := "nobody knows whether it was written"
+  ELSIF step.outcome = Async.Succeeded THEN s := "done"
+  ELSIF step.outcome = Async.Cancelled THEN s := "cancelled"
+  ELSE
+    CASE step.value OF
+      Files.InvalidPath: s := "this is no valid path"
+    | Files.InvalidLimit: s := "an offset or a limit is below zero"
+    | Files.Missing: s := "there is no such file or folder"
+    | Files.Exists: s := "it exists already"
+    | Files.Denied: s := "no permission"
+    | Files.IsDirectory: s := "this is a folder"
+    | Files.TooLarge: s := "the file is larger than allowed"
+    | Files.StorageFull: s := "the disk is full"
+    | Files.Unsupported: s := "the file or the file system does not support this"
+    | Files.NoMemory: s := "no memory"
+    | Files.CrossDevice: s := "it is on another file system"
+    | AsyncIO.TimedOut: s := "the time ran out, and the job changed nothing"
+    | Lost: s := "the helper ended during the job, which changed nothing"
+    | NoHelper: s := "no helper got ready: main must call Files.Serve before it prints, reads or does anything else"
+    ELSE s := "the system reported a failure"
+    END
+  END
+RETURN s
+END Explain;
+
+(* ---- Jobs ---- *)
+
+PROCEDURE Append1(VAR row: Row; job: Job);
+BEGIN
+  job.before := row.last; job.next := NIL; IF row.last = NIL THEN row.first := job ELSE row.last.next := job END; row.last := job
+END Append1;
+
+PROCEDURE Unlink(VAR row: Row; job: Job);
+BEGIN
+  IF job.before = NIL THEN row.first := job.next ELSE job.before.next := job.next END;
+  IF job.next = NIL THEN row.last := job.before ELSE job.next.before := job.before END;
+  job.before := NIL; job.next := NIL
+END Unlink;
+
+(* A task waits for one job at most, because its old wait ends when it goes on. See Arrive. *)
+PROCEDURE Tie(s: State; job: Job);
+VAR i: INTEGER;
+BEGIN i := job.task MOD MaxJobs; job.peer := s.asked[i]; s.asked[i] := job
+END Tie;
+
+(* The job that the task waits for, or whose result it is about to get, or NIL. *)
+PROCEDURE Asked(s: State; task: INTEGER): Job;
+VAR job: Job;
+BEGIN job := s.asked[task MOD MaxJobs]; WHILE (job # NIL) & (job.task # task) DO job := job.peer END
+RETURN job
+END Asked;
+
+(* From now on the task does not wait for this job. Nothing changes if it did not. *)
+PROCEDURE Untie(s: State; job: Job);
+VAR i: INTEGER; at: Job;
+BEGIN
+  i := job.task MOD MaxJobs;
+  IF s.asked[i] = job THEN s.asked[i] := job.peer
+  ELSE
+    at := s.asked[i]; WHILE (at # NIL) & (at.peer # job) DO at := at.peer END;
+    IF at # NIL THEN at.peer := job.peer END
+  END;
+  job.peer := NIL
+END Untie;
+
+PROCEDURE Drop(s: State; job: Job);
+BEGIN IF job # NIL THEN Untie(s, job); FREE(job); DEC(s.jobs) END
+END Drop;
+
+PROCEDURE Writes(job: Job): BOOLEAN;
+RETURN (job.kind = Frames.Replace) OR (job.kind = Frames.Append)
+END Writes;
+
+(* Does the task still wait for this job? It does not if somebody cancelled it, or let it go on. *)
+PROCEDURE Wanted(VAR tasks: Async.Runtime; job: Job): BOOLEAN;
+RETURN (job.task # 0) & (Async.Status(tasks, job.task) = Async.Waiting)
+END Wanted;
+
+(* Let the task go on with the result of the job, if it still waits. *)
+PROCEDURE Finish(s: State; VAR tasks: Async.Runtime; job: Job; outcome, value: INTEGER);
+BEGIN
+  IF (job.task # 0) & (Async.Resume(tasks, job.task, outcome, value) = Async.Ok) THEN job.done := TRUE; Append1(s.answered, job) ELSE Drop(s, job) END
+END Finish;
+
+PROCEDURE Fail(s: State; VAR tasks: Async.Runtime; job: Job; outcome, value: INTEGER);
+VAR ignored: INTEGER;
+BEGIN IF job.task # 0 THEN ignored := Async.Resume(tasks, job.task, outcome, value) END; Drop(s, job)
+END Fail;
+
+(* Nobody waits for this job any more. A helper that has it goes on with it, unless it knows nothing of it yet. *)
+PROCEDURE Desert(s: State; job: Job);
+VAR k: INTEGER; none: BYTES;
+BEGIN
+  k := 0; WHILE (k < s.count) & (s.crew[k].job # job) DO INC(k) END;
+  IF k = s.count THEN Unlink(s.waiting, job); Drop(s, job)
+  ELSIF (s.crew[k].sent = 0) & (s.crew[k].state # Sending) THEN s.crew[k].job := NIL; Drop(s, job)
+  ELSE Untie(s, job); job.task := 0; job.result.data := none
+  END
+END Desert;
+
+(* End the wait of the task for this job. *)
+PROCEDURE Abandon(s: State; VAR tasks: Async.Runtime; job: Job; outcome, value: INTEGER);
+VAR k, ignored: INTEGER;
+BEGIN
+  FOR k := 0 TO s.count - 1 DO
+    IF (s.crew[k].job = job) & Writes(job) & ((s.crew[k].sent > 0) OR (s.crew[k].state = Sending)) THEN value := Uncertain END
+  END;
+  ignored := Async.Resume(tasks, job.task, outcome, value); Desert(s, job)
+END Abandon;
+
+(* The earlier of two times, of which -1 is none. *)
+PROCEDURE Earlier(a, b: INTEGER): INTEGER;
+BEGIN IF (a < 0) OR (b >= 0) & (b < a) THEN a := b END
+RETURN a
+END Earlier;
+
+(* Must one wait for the other? *)
+PROCEDURE Conflict(a, b: Job): BOOLEAN;
+RETURN (Writes(a) OR Writes(b)) & (a.path = b.path)
+END Conflict;
+
+(* Could `job` start now, in spite of the jobs that are being done and those that were asked for before? *)
+PROCEDURE Free(s: State; job: Job): BOOLEAN;
+VAR k: INTEGER; other: Job; free: BOOLEAN;
+BEGIN
+  free := TRUE; k := 0;
+  WHILE (k < s.count) & free DO free := (s.crew[k].job = NIL) OR ~Conflict(s.crew[k].job, job); INC(k) END;
+  other := s.waiting.first; WHILE free & (other # job) DO free := ~Conflict(other, job); other := other.next END
+RETURN free
+END Free;
+
+(* A helper that can take a job: one that is ready, or one that may be started. -1 if there is none. *)
+PROCEDURE Spare(s: State; VAR tasks: Async.Runtime; now: INTEGER): INTEGER;
+VAR k, found: INTEGER;
+BEGIN
+  found := -1;
+  FOR k := s.count - 1 TO 0 BY -1 DO
+    IF (Async.Status(tasks, s.crew[k].task) = Async.Waiting)
+        & ((s.crew[k].state = Idle) OR (s.crew[k].state = Absent) & ((s.barren <= MaxBarren) OR (now >= s.again))
+          & ((found < 0) OR (s.crew[found].state = Absent))) THEN found := k
+    END
+  END
+RETURN found
+END Spare;
+
+(* Give jobs to helpers that have none, and start missing ones for the rest. Each has a task in the runtime, which goes on with the work. All of them are served
+   in one pass: a job that has to wait for one before it still has to when that one begins. The next call looks again from the first job on, because nobody
+   says when a task was cancelled whose job others wait for. A job whose time is over never starts. *)
+PROCEDURE Supply(s: State; VAR tasks: Async.Runtime; VAR woken: INTEGER);
+VAR k, present, now: INTEGER; job, next: Job;
+BEGIN
+  now := AsyncIO.Now(); job := s.waiting.first; k := -1; IF job # NIL THEN k := Spare(s, tasks, now) END;
+  WHILE (job # NIL) & (k >= 0) DO
+    next := job.next;
+    IF ~Wanted(tasks, job) THEN Unlink(s.waiting, job); Drop(s, job)
+    ELSIF ((job.deadline = AsyncIO.Never) OR (job.deadline > now)) & Free(s, job) THEN
+      Unlink(s.waiting, job); s.crew[k].job := job; s.crew[k].sent := 0;
+      IF s.crew[k].state = Absent THEN s.again := now + Second END;   (* LIMITS.md#file-starts *)
+      ASSERT(Async.Resume(tasks, s.crew[k].task, Async.Succeeded, 0) = Async.Ok); INC(woken); k := Spare(s, tasks, now)
+    END;
+    job := next
+  END;
+  FOR k := 0 TO s.count - 1 DO IF (s.crew[k].state # Absent) OR (s.crew[k].job # NIL) THEN INC(present) END END;
+  IF (present = 0) & (s.barren > MaxBarren) & (now < s.again) THEN
+    s.due := -1; WHILE s.waiting.first # NIL DO job := s.waiting.first; Unlink(s.waiting, job); Fail(s, tasks, job, Async.Failed, NoHelper); INC(woken) END
+  END
+END Supply;
+
+(* ---- One helper. Its procedures end with exactly one call that says how its task goes on. ---- *)
+
+PROCEDURE Rest(VAR w: Worker; VAR tasks: Async.Runtime; step: Async.Step);
+BEGIN ASSERT(Async.Suspend(tasks, step, Mine) = Async.Ok)
+END Rest;
+
+(* Look after this helper again a little later. The poller knows nothing of this time, so it does not take it for a task of the program that sleeps. *)
+PROCEDURE Nap(VAR w: Worker; VAR tasks: Async.Runtime; step: Async.Step);
+BEGIN
+  w.wake := AsyncIO.Later(w.pause); w.pause := 2 * w.pause; IF w.pause > MaxPause THEN w.pause := MaxPause END;
+  Rest(w, tasks, step)
+END Nap;
+
+PROCEDURE ClosePipes(VAR w: Worker);
+VAR ignored: INTEGER;
+BEGIN IF w.open THEN ignored := H.Close(w.writer); ignored := H.Close(w.reader); w.open := FALSE END
+END ClosePipes;
+
+(* The process is gone, and so nothing of its job goes on. *)
+PROCEDURE Gone(s: State; VAR w: Worker; VAR tasks: Async.Runtime);
+VAR job: Job;
+BEGIN
+  job := w.job; w.job := NIL; w.state := Absent; INC(s.barren); s.again := AsyncIO.Now() + Second;   (* LIMITS.md#file-starts *)
+  IF job = NIL THEN (* nobody asked *)
+  ELSIF w.sent = 0 THEN   (* It knew nothing of the job, so another can do it. *)
+    job.next := s.waiting.first; IF job.next = NIL THEN s.waiting.last := job ELSE job.next.before := job END; s.waiting.first := job;
+    s.due := Earlier(s.due, job.deadline)
+  ELSIF Writes(job) & (w.sent = w.total) THEN Fail(s, tasks, job, Async.Failed, Uncertain)
+  ELSE Fail(s, tasks, job, Async.Failed, Lost)   (* A helper writes nothing before it has all of the data. *)
+  END
+END Gone;
+
+(* Ask the system whether the process has ended, and again a little later if not. *)
+PROCEDURE Collect(s: State; VAR w: Worker; VAR tasks: Async.Runtime; step: Async.Step);
+VAR rc, code: INTEGER;
+BEGIN
+  IF ~w.killed & (AsyncIO.Now() >= w.until) THEN rc := H.Kill(w.child); w.killed := TRUE END;
+  rc := H.Reap(w.child, code);
+  IF rc = Again THEN Nap(w, tasks, step) ELSE Gone(s, w, tasks); Rest(w, tasks, step) END
+END Collect;
+
+(* It has ended, or it does not do what it should. This never tears an Append: a true helper that has all of the data says nothing before it has written it, and
+   closes its output only when it ends. *)
+PROCEDURE Leave(s: State; VAR w: Worker; VAR tasks: Async.Runtime; step: Async.Step; kill: BOOLEAN);
+BEGIN
+  ClosePipes(w); w.state := Leaving; w.pause := 1; w.killed := FALSE;
+  IF kill THEN w.until := 0 ELSE w.until := AsyncIO.Later(Grace) END;   (* LIMITS.md#file-starts *)
+  Collect(s, w, tasks, step)
+END Leave;
+
+(* Go on when the pipe is ready. If the system refuses to watch it, look a little later whether it is. The helper is not to blame, and keeps its job. *)
+PROCEDURE Await(VAR w: Worker; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; step: Async.Step; interest: INTEGER);
+VAR status: INTEGER;
+BEGIN
+  IF interest = Readable THEN status := AsyncIO.AwaitReadable(poller, tasks, step, w.reader, AsyncIO.Never, Mine)
+  ELSE status := AsyncIO.AwaitWritable(poller, tasks, step, w.writer, AsyncIO.Never, Mine)
+  END;
+  IF status = Async.Ok THEN w.pause := 1 ELSE Nap(w, tasks, step) END
+END Await;
+
+(* Make a process. FALSE if the system refused. *)
+PROCEDURE Start(s: State; VAR w: Worker): BOOLEAN;
+BEGIN
+  w.open := H.Spawn(w.child, w.reader, w.writer, Helper.Called(s.program), Helper.Marker) = HostOk;
+  IF w.open THEN
+    w.state := Starting; w.foreign := FALSE; w.got := 0; w.have := 0; w.pause := 1; w.until := AsyncIO.Later(StartLimit)   (* LIMITS.md#file-starts *)
+  END
+RETURN w.open
+END Start;
+
+(* The next bytes of the job: its header and its path come first, then the data. *)
+PROCEDURE Fill(VAR w: Worker);
+VAR header: Frames.Header; part: Bytes.Range; i, first: INTEGER;
+BEGIN
+  w.at := 0; w.filled := 0; first := Frames.Size + LEN(w.job.name);
+  IF w.sent = 0 THEN
+    Frames.Put(header, w.job.kind, w.job.id, w.job.a, w.job.b, LEN(w.job.name));
+    FOR i := 0 TO Frames.Size - 1 DO w.io.out[i] := header[i] END;
+    part.count := LEN(w.job.name); ASSERT(Managed.CopyFrom(w.job.name, part, w.io.out, Frames.Size)); w.filled := first; part.start := 0
+  ELSE part.start := w.sent - first
+  END;
+  part.count := LEN(w.job.body) - part.start; IF part.count > LEN(w.io.out) - w.filled THEN part.count := LEN(w.io.out) - w.filled END;
+  ASSERT(Managed.CopyFrom(w.job.body, part, w.io.out, w.filled)); INC(w.filled, part.count)
+END Fill;
+
+PROCEDURE Decode(VAR body: ARRAY OF BYTE; VAR report: Files.Report);
+VAR i: INTEGER;
+BEGIN
+  ASSERT(Binary.ReadI64BE(body, i, report.stage)); ASSERT(Binary.ReadI64BE(body, i, report.reason));
+  ASSERT(Binary.ReadI64BE(body, i, report.closeReason)); ASSERT(Binary.ReadI64BE(body, i, report.cleanupReason));
+  ASSERT(Binary.ReadI64BE(body, i, report.publication)); ASSERT(Binary.ReadI64BE(body, i, report.errorAt))
+END Decode;
+
+(* The job is done, and this is the answer. *)
+PROCEDURE Conclude(s: State; VAR w: Worker; VAR tasks: Async.Runtime);
+VAR job: Job; none: BYTES;
+BEGIN
+  job := w.job; w.job := NIL; w.state := Idle; s.barren := 0;
+  job.result.status := w.frame.a; job.result.bytes := w.frame.b; Decode(w.io.in, job.result.report);
+  IF job.result.status = IO.Ok THEN Finish(s, tasks, job, Async.Succeeded, job.result.bytes)
+  ELSE
+    job.result.data := none;
+    IF job.result.report.publication = Files.Unknown THEN Finish(s, tasks, job, Async.Failed, Uncertain)
+    ELSIF job.result.report.reason = Files.None THEN Finish(s, tasks, job, Async.Failed, Files.Other)
+    ELSE Finish(s, tasks, job, Async.Failed, job.result.report.reason)
+    END
+  END
+END Conclude;
+
+(* Is this what the helper may say now? *)
+PROCEDURE Expected(VAR w: Worker): BOOLEAN;
+VAR ok: BOOLEAN; most: INTEGER;
+BEGIN
+  IF w.state = Starting THEN ok := w.frame.kind = Frames.Hello
+  ELSIF w.frame.id # w.job.id THEN ok := FALSE
+  ELSIF w.frame.kind = Frames.Data THEN
+    IF w.job.kind = Frames.ReadAll THEN most := w.job.a ELSIF w.job.kind = Frames.Read THEN most := w.job.b END;
+    ok := w.frame.length <= most - w.job.result.bytes
+  ELSE ok := (w.frame.kind = Frames.Answer) & (Writes(w.job) OR (w.frame.a # IO.Ok) OR (w.frame.b = w.job.result.bytes))
+  END
+RETURN ok
+END Expected;
+
+(* A whole message is here. *)
+PROCEDURE Accept(s: State; VAR w: Worker; VAR tasks: Async.Runtime);
+VAR piece: BYTES;
+BEGIN
+  IF w.frame.kind = Frames.Hello THEN w.state := Idle
+  ELSIF w.frame.kind = Frames.Data THEN
+    INC(w.job.result.bytes, w.frame.length);
+    IF w.job.task # 0 THEN   (* `x := x + piece` lets x grow where it is. Any other form copies all that came before, for each piece. *)
+      ASSERT(Managed.Freeze(w.io.in, w.frame.length, piece) = Managed.Ok);
+      w.job.result.data := w.job.result.data + piece
+    END
+  ELSE Conclude(s, w, tasks)
+  END;
+  w.got := 0; w.have := 0
+END Accept;
+
+(* Read once. HostOk: something came. Again: nothing now. Anything else: it has ended or talks nonsense, and says so again if it is asked again. *)
+PROCEDURE Listen(s: State; VAR w: Worker; VAR tasks: Async.Runtime): INTEGER;
+VAR rc, n: INTEGER;
+BEGIN
+  IF w.foreign THEN (* that is enough *)
+  ELSIF w.got < Frames.Size THEN
+    rc := H.ReadSome(w.reader, w.head, w.got, Frames.Size - w.got, n); INC(w.got, n);
+    IF (rc = HostOk) & (w.got = Frames.Size) THEN w.foreign := ~Frames.Get(w.head, w.frame) OR ~Expected(w) END
+  ELSE rc := H.ReadSome(w.reader, w.io.in, w.have, w.frame.length - w.have, n); INC(w.have, n)
+  END;
+  IF w.foreign THEN rc := IO.Failed
+  ELSIF (rc = HostOk) & (w.got = Frames.Size) & (w.have = w.frame.length) THEN Accept(s, w, tasks)
+  END
+RETURN rc
+END Listen;
+
+(* Send one block at most, so that others get their turn. *)
+PROCEDURE Send(s: State; VAR w: Worker; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; step: Async.Step);
+VAR rc, n: INTEGER;
+BEGIN
+  IF w.at = w.filled THEN Fill(w) END;
+  WHILE (w.at < w.filled) & (rc = HostOk) DO
+    rc := H.WriteSome(w.writer, w.io.out, w.at, w.filled - w.at, n); INC(w.at, n); INC(w.sent, n)
+  END;
+  IF (rc # HostOk) & (rc # Again) THEN Leave(s, w, tasks, step, FALSE)
+  ELSIF w.sent = w.total THEN w.state := Receiving; Await(w, poller, tasks, step, Readable)
+  ELSE Await(w, poller, tasks, step, Writable)
+  END
+END Send;
+
+(* The helper is ready. Begin with its job, if it has one that somebody still wants. *)
+PROCEDURE Begin(s: State; VAR w: Worker; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; step: Async.Step);
+BEGIN
+  IF (w.job # NIL) & ~Wanted(tasks, w.job) THEN Drop(s, w.job); w.job := NIL END;
+  IF w.job = NIL THEN Rest(w, tasks, step)
+  ELSE
+    w.state := Sending; w.total := Frames.Size + LEN(w.job.name) + LEN(w.job.body); w.at := 0; w.filled := 0;
+    Send(s, w, poller, tasks, step)
+  END
+END Begin;
+
+(* Go on with the helper until there is nothing to do without waiting, or for one message. *)
+PROCEDURE Hear(s: State; VAR w: Worker; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; step: Async.Step);
+VAR rc: INTEGER;
+BEGIN
+  REPEAT rc := Listen(s, w, tasks) UNTIL (rc # HostOk) OR (w.got = 0);
+  IF (rc # HostOk) & (rc # Again) THEN Leave(s, w, tasks, step, w.foreign)
+  ELSIF w.state = Idle THEN Begin(s, w, poller, tasks, step)
+  ELSIF (w.state = Starting) & (AsyncIO.Now() >= w.until) THEN Leave(s, w, tasks, step, TRUE)   (* It did not say Hello in time. *)
+  ELSE Await(w, poller, tasks, step, Readable)
+  END
+END Hear;
+
+PROCEDURE Drive(s: State; VAR w: Worker; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; step: Async.Step);
+BEGIN
+  w.wake := -1;
+  CASE w.state OF
+    Absent:
+    IF w.job = NIL THEN Rest(w, tasks, step)
+    ELSIF Start(s, w) THEN Await(w, poller, tasks, step, Readable)
+    ELSE Gone(s, w, tasks); Rest(w, tasks, step)
+    END
+  | Idle: Begin(s, w, poller, tasks, step)
+  | Sending: Send(s, w, poller, tasks, step)
+  | Starting, Receiving: Hear(s, w, poller, tasks, step)
+  | Leaving: Collect(s, w, tasks, step)
+  END
+END Drive;
+
+(* ---- Time ---- *)
+
+(* The time of a waiting job is over: nothing was done. *)
+PROCEDURE ExpireWaiting(s: State; VAR tasks: Async.Runtime; now: INTEGER; VAR woken: INTEGER);
+VAR job, next: Job;
+BEGIN
+  IF (s.due >= 0) & (s.due <= now) THEN
+    s.due := -1; job := s.waiting.first;
+    WHILE job # NIL DO
+      next := job.next;
+      IF (job.deadline >= 0) & (job.deadline <= now) THEN Unlink(s.waiting, job); Fail(s, tasks, job, Async.Failed, AsyncIO.TimedOut); INC(woken)
+      ELSE s.due := Earlier(s.due, job.deadline)
+      END;
+      job := next
+    END
+  END
+END ExpireWaiting;
+
+(* End the jobs whose time is over. The answer can be in the pipe already although the poller has not named it yet, so read first until there is nothing now.
+   LIMITS.md#file-turns
+   And let the helpers go on whose time has come. *)
+PROCEDURE Expire(s: State; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; VAR woken: INTEGER);
+VAR now, k, rc: INTEGER;
+BEGIN
+  now := AsyncIO.Now(); ExpireWaiting(s, tasks, now, woken);
+  FOR k := 0 TO s.count - 1 DO
+    IF (s.crew[k].job # NIL) & (s.crew[k].job.task # 0) & (s.crew[k].job.deadline >= 0) & (s.crew[k].job.deadline <= now) THEN
+      rc := Again;   (* Before the helper has all of the job, it cannot have answered. *)
+      IF s.crew[k].state = Receiving THEN REPEAT rc := Listen(s, s.crew[k], tasks) UNTIL (rc # HostOk) OR (s.crew[k].job = NIL) END;
+      IF s.crew[k].job # NIL THEN Abandon(s, tasks, s.crew[k].job, Async.Failed, AsyncIO.TimedOut) END;
+      INC(woken);
+      (* The task that looks after the helper waits for something that has just been read: the answer, or the end of the helper. It says Invalid if it does not
+         wait any more, or for a time. *)
+      IF rc # Again THEN rc := AsyncIO.Stop(poller, tasks, s.crew[k].task) END
+    END;
+    IF (s.crew[k].state = Starting) & (s.crew[k].until <= now) & (AsyncIO.Stop(poller, tasks, s.crew[k].task) = Async.Ok) THEN INC(woken) END;   (* no Hello in time *)
+    IF (s.crew[k].wake >= 0) & (s.crew[k].wake <= now) THEN
+      s.crew[k].wake := -1; IF Async.Resume(tasks, s.crew[k].task, Async.Succeeded, 0) = Async.Ok THEN INC(woken) END
+    END
+  END
+END Expire;
+
+(* When something is to be done here at the latest, or -1. `own`: how many waits for a pipe are only there for helpers whose jobs nobody waits for; -1 if a task
+   of the program waits for a job. *)
+PROCEDURE Due(s: State; VAR tasks: Async.Runtime; now: INTEGER; VAR own: INTEGER): INTEGER;
+VAR due, k: INTEGER; job: Job; wanted: BOOLEAN;
+BEGIN
+  due := -1; own := 0;
+  FOR k := 0 TO s.count - 1 DO
+    IF s.crew[k].wake >= 0 THEN due := Earlier(due, s.crew[k].wake) ELSIF s.crew[k].state = Starting THEN due := Earlier(due, s.crew[k].until) END;
+    IF (s.crew[k].job # NIL) & Wanted(tasks, s.crew[k].job) THEN wanted := TRUE; due := Earlier(due, s.crew[k].job.deadline) END;
+    IF (s.crew[k].state >= Starting) & (s.crew[k].state # Idle) & (s.crew[k].wake < 0) & (Async.Status(tasks, s.crew[k].task) = Async.Waiting) THEN INC(own) END
+  END;
+  job := s.waiting.first; WHILE ~wanted & (job # NIL) DO wanted := Wanted(tasks, job); job := job.next END;
+  IF wanted THEN
+    own := -1; due := Earlier(due, s.due);
+    IF (s.waiting.first # NIL) & (s.barren > MaxBarren) & (s.again > now) THEN due := Earlier(due, s.again) END   (* A missing helper may be started then. *)
+  END
+RETURN due
+END Due;
+
+(* How many milliseconds from `now` until `time`, rounded up; -1 is no time. *)
+PROCEDURE Until(time, now: INTEGER): INTEGER;
+VAR milliseconds: INTEGER;
+BEGIN
+  IF time < 0 THEN milliseconds := AsyncIO.Forever
+  ELSIF time <= now THEN milliseconds := 0
+  ELSIF (time - now) DIV 1000000 >= MaxMilliseconds THEN milliseconds := MaxMilliseconds
+  ELSE milliseconds := (time - now - 1) DIV 1000000 + 1
+  END
+RETURN milliseconds
+END Until;
+
+(* ---- For the program ---- *)
+
+(** Is this process a helper? You need it only if `main` must do something before Serve in the program but not in a helper. *)
+PROCEDURE IsHelper*(): BOOLEAN;
+RETURN Helper.IsHelper()
+END IsHelper;
+
+(*! Does Open say NotServed, or does every job end with NoHelper? Then this call is missing, or it does not come first in `main`. *)
+(** Call this first in `main`. In the program that the user started it returns FALSE at once: go on. In a helper it does the jobs, and returns TRUE when the
+    program has ended or closed its helpers: then return from `main`. Before this call, do not print and do not read standard input.
+    With @oberon/workers too: IF ~Files.Serve() & ~Workers.Serve(Work) THEN. *)
+PROCEDURE Serve*(): BOOLEAN;
+VAR helper: BOOLEAN;
+BEGIN served := TRUE; helper := Helper.IsHelper(); IF helper THEN Helper.Work END
+RETURN helper
+END Serve;
+
+(* Take the tasks of the helpers out of the runtime, and wait until all processes are gone. Those that have not ended at `until` are killed. *)
+PROCEDURE Dismiss(s: State; VAR tasks: Async.Runtime; until: INTEGER);
+VAR k, rc, code, present, last, kind, cookie, flags, nap: INTEGER; set: E.Handle; ended: Async.Result; before: State; killed, timed, blind: BOOLEAN; named: SET;
+BEGIN
+  FOR k := 0 TO s.count - 1 DO
+    IF s.crew[k].task # 0 THEN
+      rc := Async.Cancel(tasks, s.crew[k].task); rc := Async.Take(tasks, s.crew[k].task, ended)
+    END;
+    (* The end of its input ends a helper, after the job that it knows whole. The answer about a job that writes is still worth reading. *)
+    IF s.crew[k].open THEN
+      rc := H.Close(s.crew[k].writer);
+      IF (s.crew[k].state # Receiving) OR ~Writes(s.crew[k].job) THEN rc := H.Close(s.crew[k].reader); s.crew[k].open := FALSE END
+    END
+  END;
+  (* Sleep until one of them ends. If the system does not watch them all, and in the moment between the end and its status, look every 2 ms: LIMITS.md#file-starts. *)
+  timed := E.Create(set) = HostOk;
+  FOR k := 0 TO s.count - 1 DO blind := blind OR timed & (s.crew[k].state # Absent) & (E.Add(set, s.crew[k].child, Readable, k + 1) # HostOk) END;
+  REPEAT
+    present := 0; IF blind THEN nap := Soon ELSE nap := MaxPause END;
+    IF ~killed & (until >= 0) & (AsyncIO.Now() >= until) THEN
+      killed := TRUE; FOR k := 0 TO s.count - 1 DO IF s.crew[k].state # Absent THEN rc := H.Kill(s.crew[k].child) END END
+    END;
+    FOR k := 0 TO s.count - 1 DO
+      IF s.crew[k].state # Absent THEN
+        IF H.Reap(s.crew[k].child, code) = Again THEN INC(present); last := k; IF k IN named THEN nap := Soon END
+        ELSIF s.crew[k].open THEN
+          (* What it said before it ended is still in the pipe. *)
+          REPEAT rc := Listen(s, s.crew[k], tasks) UNTIL (rc # HostOk) OR (s.crew[k].job = NIL);
+          rc := H.Close(s.crew[k].reader); s.crew[k].open := FALSE; s.crew[k].state := Absent
+        ELSE s.crew[k].state := Absent
+        END
+      END
+    END;
+    IF present > 0 THEN
+      IF ~killed & (until >= 0) THEN k := Until(until, AsyncIO.Now()); IF k < nap THEN nap := k END END;
+      (* Without a set, or if the system refuses to wait with it, wait for one of them alone. If that collects it, Reap says so next. *)
+      IF timed THEN rc := E.Wait(set, nap, cookie, flags) ELSE rc := IO.Failed END;
+      IF rc = HostOk THEN INCL(named, cookie - 1); rc := E.Remove(set, s.crew[cookie - 1].child)
+      ELSIF rc # Again THEN IF nap > Soon THEN nap := Soon END; rc := Children.Wait(s.crew[last].child, nap, kind, code)
+      END
+    END
+  UNTIL present = 0;
+  IF timed THEN rc := E.Close(set) END;
+  FOR k := 0 TO s.count - 1 DO
+    IF s.crew[k].job # NIL THEN
+      IF Writes(s.crew[k].job) & (s.crew[k].sent > 0) & (s.crew[k].sent = s.crew[k].total) THEN rc := Uncertain ELSE rc := 0 END;
+      Fail(s, tasks, s.crew[k].job, Async.Cancelled, rc)
+    END;
+    FREE(s.crew[k].io)
+  END;
+  IF all = s THEN all := s.next
+  ELSE before := all; WHILE before.next # s DO before := before.next END; before.next := s.next
+  END
+END Dismiss;
+
+PROCEDURE Forget(s: State; VAR row: Row);
+VAR job: Job;
+BEGIN WHILE row.first # NIL DO job := row.first; Unlink(row, job); Drop(s, job) END
+END Forget;
+
+(* `held`: the caller knows that this file is a program with this module. *)
+PROCEDURE Launch(VAR files: Helpers; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; helpers: INTEGER; program: STRING; held: BOOLEAN): INTEGER;
+VAR s: State; key: AsyncIO.Key; k, status: INTEGER;
+BEGIN
+  IF Helper.Marked() THEN status := InHelper   (* also if it lost the name of a helper *)
+  ELSIF ~served THEN status := NotServed
+  ELSIF (Find(files) # NIL) OR (helpers < 1) OR (helpers > MaxHelpers) OR (Async.Identity(tasks) = 0) THEN status := Async.Invalid
+  ELSIF ~held & ~Helper.Holds(program, FALSE) THEN status := CannotStart
+  ELSIF AsyncIO.Reserve(poller, tasks, key) # Async.Ok THEN status := Async.Invalid
+  ELSE
+    NEW(s);
+    IF s = NIL THEN status := Async.Full; ASSERT(AsyncIO.Release(poller, tasks, key) = Async.Ok)
+    ELSE
+      s.key := key; s.count := helpers; s.program := program; s.owner := Async.Identity(tasks); s.due := -1; INC(last); s.id := last; s.next := all; all := s;
+      status := Async.Ok; k := 0;
+      WHILE (k < helpers) & (status = Async.Ok) DO
+        NEW(s.crew[k].io); s.crew[k].wake := -1;
+        IF s.crew[k].io = NIL THEN status := Async.Full
+        ELSE
+          status := Async.Spawn(tasks, Mine, s.crew[k].task);
+          IF (status = Async.Ok) & ~Start(s, s.crew[k]) THEN status := CannotStart END
+        END;
+        INC(k)
+      END;
+      IF status = Async.Ok THEN files.id := s.id ELSE Dismiss(s, tasks, 0); FREE(s); ASSERT(AsyncIO.Release(poller, tasks, key) = Async.Ok) END
+    END
+  END
+RETURN status
+END Launch;
+
+(** As Open, but the helpers run this program file. It must call Serve too. Open finds the file of the running program by the name under which it was
+    started. Take this if that name can be a false one.
+
+    It must be the program itself, or a link to it, and it must be readable. A script that starts the program is refused with CannotStart: the program would not
+    see that it is a helper, and would run as if the user had started it. *)
+PROCEDURE OpenWith*(VAR files: Helpers; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; helpers: INTEGER; program: STRING): INTEGER;
+RETURN Launch(files, poller, tasks, helpers, program, FALSE)
+END OpenWith;
+
+(** Start so many helpers, 1 to MaxHelpers. As many jobs can be done at the same time; two are enough for most programs. Each takes one place in the runtime,
+    so open that with as many more.
+    Async.Ok, or NotServed, CannotStart, InHelper, Async.Full, Async.Untaken, Async.Closed or Async.Invalid, for example if `files` is open already, the
+    runtime has helpers already, or the poller or the runtime is not open or belongs to another one. Close it at the end. *)
+PROCEDURE Open*(VAR files: Helpers; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; helpers: INTEGER): INTEGER;
+VAR program: STRING;
+BEGIN program := Helper.Program()
+RETURN Launch(files, poller, tasks, helpers, program, program # "")
+END Open;
+
+(*! A server closes this only when it ends. If it matters whether the last jobs were done, let the tasks wait for them first. *)
+(** End the helpers and wait until every process is gone. A helper ends a job to write of which it has all of the data, so this can take a while. After so many
+    milliseconds, 0 to 2147483647, or AsyncIO.Forever, those that are left are killed. All tasks stand still meanwhile.
+
+    Then you can use AsyncIO.Next again. Tasks that waited for a job go on: with its outcome if it was still done, otherwise with Async.Cancelled. The
+    value is then 0 if nothing was written, or Uncertain. What was read and not taken is lost.
+    Async.Invalid if it is not open, belongs to another runtime or poller, or `patience` is out of range. *)
+PROCEDURE Close*(VAR files: Helpers; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; patience: INTEGER): INTEGER;
+VAR s: State; job: Job; k, status, until: INTEGER;
+BEGIN
+  s := Find(files); status := Async.Invalid;
+  IF (s # NIL) & (s.owner = Async.Identity(tasks)) & (patience >= AsyncIO.Forever) & (patience <= MaxMilliseconds)
+      & (AsyncIO.Release(poller, tasks, s.key) = Async.Ok) THEN   (* not with another poller *)
+    until := -1; IF patience # AsyncIO.Forever THEN until := AsyncIO.Later(patience) END;
+    WHILE s.waiting.first # NIL DO job := s.waiting.first; Unlink(s.waiting, job); Fail(s, tasks, job, Async.Cancelled, 0) END;
+    FOR k := 0 TO s.count - 1 DO status := AsyncIO.Stop(poller, tasks, s.crew[k].task) END;   (* so that the poller forgets the pipes *)
+    Dismiss(s, tasks, until);
+    Forget(s, s.answered); Drop(s, s.current); ASSERT(s.jobs = 0); FREE(s); files.id := 0; status := Async.Ok
+  END
+RETURN status
+END Close;
+
+(* Let the task of this step wait for a job. *)
+PROCEDURE Submit(files: Helpers; VAR tasks: Async.Runtime; step: Async.Step; kind: INTEGER; path: STRING; a, b: INTEGER; body: BYTES;
+                 deadline, context: INTEGER): INTEGER;
+VAR s: State; job, next: Job; status, woken: INTEGER;
+BEGIN
+  s := Find(files);
+  IF (s = NIL) OR (s.owner # Async.Identity(tasks)) OR ~Async.IsRunning(tasks, step) OR (deadline # AsyncIO.Never) & (deadline < Async.FirstTime) THEN
+    status := Async.Invalid
+  ELSE
+    IF s.jobs >= MaxJobs THEN   (* Forget the jobs of tasks that were cancelled. *)
+      job := s.waiting.first;
+      WHILE job # NIL DO
+        next := job.next; IF ~Wanted(tasks, job) THEN Unlink(s.waiting, job); Drop(s, job) END; job := next
+      END
+    END;
+    job := NIL; IF s.jobs < MaxJobs THEN NEW(job) END;
+    IF job = NIL THEN status := Async.Full
+    ELSE
+      INC(s.jobs); INC(s.lastJob); job.id := s.lastJob; job.kind := kind; job.path := path; job.a := a; job.b := b; job.body := body;
+      job.task := step.id; job.deadline := deadline; job.result.report.errorAt := -1; Tie(s, job);
+      ASSERT(Async.Suspend(tasks, step, context) = Async.Ok); status := Async.Ok;
+      IF LEN(path) <= Frames.MaxPath THEN job.name := Text.Encode(path) END;
+      IF (LEN(path) > Frames.MaxPath) OR (LEN(job.name) > Frames.MaxPath) THEN   (* IO.Files says the same about every path that is too long. *)
+        job.result.status := IO.Failed; job.result.report.reason := Files.InvalidPath; job.result.report.stage := Files.Validate;
+        IF kind = Frames.Replace THEN job.result.report.stage := Files.Open; job.result.report.publication := Files.NotPublished END;
+        Finish(s, tasks, job, Async.Failed, Files.InvalidPath)
+      ELSE Append1(s.waiting, job); s.due := Earlier(s.due, deadline); Supply(s, tasks, woken)   (* The helper has its turn before the tasks that come after this one. *)
+      END
+    END
+  END
+RETURN status
+END Submit;
+
+(*! The last two numbers are easy to exchange: first the time, then the context. A deadline that is no time from AsyncIO.Now or Later is Invalid. *)
+(** Read `count` bytes, 0 to MaxPart, from `offset` on. The task of this step goes on with the new context; then Take gives the bytes. There are fewer only at
+    the end of the file, and none behind it.
+
+    `deadline`: such as AsyncIO.Later(5000), or AsyncIO.Never. When it comes first, the step has the outcome Async.Failed and the value AsyncIO.TimedOut.
+    Async.Ok: the task waits. Async.Full: there are MaxJobs already. Let the task sleep, and try again. Async.Invalid: something is not open, the task is
+    not Running, or a number is out of range. *)
+PROCEDURE Read*(files: Helpers; VAR tasks: Async.Runtime; step: Async.Step; path: STRING; offset, count, deadline, context: INTEGER): INTEGER;
+VAR none: BYTES; status: INTEGER;
+BEGIN
+  status := Async.Invalid;
+  IF (count >= 0) & (count <= MaxPart) THEN status := Submit(files, tasks, step, Frames.Read, path, offset, count, none, deadline, context) END
+RETURN status
+END Read;
+
+(** Read a whole file, if it has at most `limit` bytes. Otherwise the step has the value IO.Files.TooLarge. Everything else is as with Read. All of it is
+    in memory at once, so give a limit that you can afford. *)
+PROCEDURE ReadAll*(files: Helpers; VAR tasks: Async.Runtime; step: Async.Step; path: STRING; limit, deadline, context: INTEGER): INTEGER;
+VAR none: BYTES;
+RETURN Submit(files, tasks, step, Frames.ReadAll, path, limit, 0, none, deadline, context)
+END ReadAll;
+
+(** Write a whole file, new or in the place of an old one. Whatever happens, the file has the old or the new content, never a mixture, as with
+    IO.Files.Replace. Durable also waits until the new content is on the disk, as IO.Files.FinishDurable does.
+
+    If the deadline comes while the job still waits, nothing was written, and the value of the step is AsyncIO.TimedOut. If a helper has it already, the value
+    is Uncertain: it goes on and can still be done. The library never writes anything twice. The statuses are as with Read. *)
+PROCEDURE Replace*(files: Helpers; VAR tasks: Async.Runtime; step: Async.Step; path: STRING; data: BYTES; durable: BOOLEAN;
+                   deadline, context: INTEGER): INTEGER;
+RETURN Submit(files, tasks, step, Frames.Replace, path, ORD(durable), LEN(data), data, deadline, context)
+END Replace;
+
+(** Write at the end of a file, and make it if there is none. At most MaxPart bytes, otherwise Async.Invalid. A failure can leave a part of them
+    in the file: `bytes` of the result says how many. Everything else is as with Replace. Durable does not cover the name of a new file. *)
+PROCEDURE Append*(files: Helpers; VAR tasks: Async.Runtime; step: Async.Step; path: STRING; data: BYTES; durable: BOOLEAN;
+                  deadline, context: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Async.Invalid;
+  IF LEN(data) <= MaxPart THEN
+    status := Submit(files, tasks, step, Frames.Append, path, ORD(durable), LEN(data), data, deadline, context)
+  END
+RETURN status
+END Append;
+
+(** What became of the job that this step brings. Take it before the next call of Next, which forgets it. Once only.
+    Async.Ok, or Async.Empty if this step brings none: after a failure that is not from IO.Files, such as TimedOut, there is nothing more to say.
+    Async.Invalid if the helpers are not open. *)
+PROCEDURE Take*(files: Helpers; step: Async.Step; VAR result: Result): INTEGER;
+VAR s: State; status: INTEGER;
+BEGIN
+  s := Find(files);
+  IF s = NIL THEN status := Async.Invalid
+  ELSIF (s.current = NIL) OR (s.current.task # step.id) THEN status := Async.Empty
+  ELSE result := s.current.result; Drop(s, s.current); s.current := NIL; status := Async.Ok
+  END
+RETURN status
+END Take;
+
+(** End the wait of a task for a job. It goes on with the outcome Async.Cancelled. If the job writes and a helper has it already, the value is Uncertain, because
+    it goes on; otherwise 0, and nothing was written. Async.Invalid if the task does not wait here. *)
+PROCEDURE Stop*(files: Helpers; VAR tasks: Async.Runtime; task: INTEGER): INTEGER;
+VAR s: State; job: Job; status: INTEGER;
+BEGIN
+  s := Find(files); status := Async.Invalid;
+  IF (s # NIL) & (s.owner = Async.Identity(tasks)) & (Async.Status(tasks, task) = Async.Waiting) THEN
+    job := Asked(s, task); IF job # NIL THEN Abandon(s, tasks, job, Async.Cancelled, 0); status := Async.Ok END
+  END
+RETURN status
+END Stop;
+
+(* A task goes on, so it does not wait for its job any more. Keep the result until the next call. If there is none yet, somebody else let the task go on: then
+   the job must not end the next wait of the task, whatever that is for. *)
+PROCEDURE Arrive(s: State; task: INTEGER);
+VAR job: Job;
+BEGIN
+  job := Asked(s, task);
+  IF job # NIL THEN
+    IF ~job.done THEN Desert(s, job) ELSE Unlink(s.answered, job); Untie(s, job); s.current := job END
+  END
+END Arrive;
+
+(* Forget what was read for tasks that were cancelled before they went on. *)
+PROCEDURE Sweep(s: State; VAR tasks: Async.Runtime);
+VAR job, next: Job;
+BEGIN
+  job := s.answered.first;
+  WHILE job # NIL DO
+    next := job.next; IF Async.Status(tasks, job.task) # Async.Runnable THEN Unlink(s.answered, job); Drop(s, job) END; job := next
+  END
+END Sweep;
+
+(*! Does AsyncIO.Next say Reserved? This one takes its place while helpers are open. *)
+(** Give the next step to do. This is AsyncIO.Next, which also looks after the helpers: `limit` and the statuses are the same. Async.Empty comes at once if no
+    task sleeps, or waits for a job or the network, even if a helper still has a job that nobody waits for: Close lets it end. Async.Empty also comes when
+    helpers had much to do and the time is over. *)
+PROCEDURE Next*(VAR files: Helpers; VAR poller: AsyncIO.Poller; VAR tasks: Async.Runtime; limit: INTEGER; VAR step: Async.Step): INTEGER;
+VAR s: State; given: Async.Step; status, stop, now, due, own, k, woken, turns: INTEGER; done: BOOLEAN;
+BEGIN
+  s := Find(files);
+  IF (s = NIL) OR (s.owner # Async.Identity(tasks)) OR (limit < AsyncIO.Forever) OR (limit > MaxMilliseconds) THEN status := Async.Invalid
+  ELSE
+    Drop(s, s.current); s.current := NIL; IF s.answered.first # NIL THEN Sweep(s, tasks) END; Supply(s, tasks, woken);
+    stop := -1; IF limit # AsyncIO.Forever THEN stop := AsyncIO.Later(limit) END;
+    REPEAT
+      now := AsyncIO.Now(); due := Earlier(stop, Due(s, tasks, now, own));
+      status := AsyncIO.NextReserved(poller, tasks, s.key, Until(due, now), own, given); woken := 0;
+      k := 0; IF status = Async.Ok THEN WHILE (k < s.count) & (s.crew[k].task # given.id) DO INC(k) END END;
+      IF (status = Async.Ok) & (k < s.count) THEN
+        Drive(s, s.crew[k], poller, tasks, given); Expire(s, poller, tasks, woken); Supply(s, tasks, woken);
+        IF (stop >= 0) & (AsyncIO.Now() >= stop) THEN INC(turns); IF turns > Turns THEN done := TRUE; status := Async.Empty END END   (* LIMITS.md#file-turns *)
+      ELSIF (status = Async.Empty) OR (status = AsyncIO.Idle) THEN
+        Expire(s, poller, tasks, woken); Supply(s, tasks, woken);
+        done := (woken = 0) & ((status = AsyncIO.Idle) OR (stop >= 0) & (AsyncIO.Now() >= stop)); status := Async.Empty
+      ELSE
+        IF status = Async.Ok THEN Arrive(s, given.id) END;
+        IF (status = Async.Ok) OR (status = AsyncIO.Broken) THEN Expire(s, poller, tasks, woken); Supply(s, tasks, woken) END;
+        IF (status = Async.Ok) OR (status = Async.Forgotten) THEN step := given END;
+        done := (status # AsyncIO.Broken) OR (woken = 0)   (* Whatever the system refuses, jobs end at their deadlines. *)
+      END
+    UNTIL done
+  END
+RETURN status
+END Next;
+END AsyncIO.Files.

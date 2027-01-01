@@ -1,0 +1,27 @@
+(* What AsyncIO uses of Net.UDP, over Fake, and what it asks Host.UDP about a handle: whether that is a socket for messages. *)
+MODULE FakeUDP;
+IMPORT Fake, S := Net.Status;
+TYPE Socket* = RECORD handle*: Fake.Handle END;
+VAR messages: INTEGER;   (* the number of the only handle that is one, and 1 *)
+
+PROCEDURE Messages*(resource: INTEGER); BEGIN messages := resource + 1 END Messages;
+PROCEDURE Is*(VAR handle: Fake.Handle): BOOLEAN; RETURN handle.id MOD Fake.Most + 1 = messages END Is;
+
+PROCEDURE Port*(VAR handle: Fake.Handle; VAR port: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN port := 1; IF ~Fake.Alive(handle) THEN status := 5 ELSIF ~Is(handle) THEN status := 8 END
+RETURN status
+END Port;
+
+PROCEDURE Watch*(VAR events: Fake.Handle; VAR socket: Socket; interest, token: INTEGER): INTEGER;
+RETURN S.FromHost(Fake.Add(events, socket.handle, interest, token))
+END Watch;
+
+PROCEDURE Modify*(VAR events: Fake.Handle; VAR socket: Socket; interest, token: INTEGER): INTEGER;
+RETURN S.FromHost(Fake.Modify(events, socket.handle, interest, token))
+END Modify;
+
+PROCEDURE Unwatch*(VAR events: Fake.Handle; VAR socket: Socket): INTEGER;
+RETURN S.FromHost(Fake.Remove(events, socket.handle))
+END Unwatch;
+END FakeUDP.

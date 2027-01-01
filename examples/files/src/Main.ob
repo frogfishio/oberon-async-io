@@ -1,0 +1,52 @@
+(* One task ticks. Another writes a file and reads it back, and the first goes on ticking meanwhile, however slow the disk is.
+   The file is notes.txt in the current folder, or the one that you name as argument. *)
+MODULE Main;
+IMPORT Async, AsyncIO, Files := AsyncIO.Files, Process, Text, Console := IO.Console;
+
+CONST Tick = 1; Save = 2; Saved = 3; Loaded = 4; Patience = 10000;   (* for the end of the helpers, in milliseconds *)
+
+VAR tasks: Async.Runtime; poller: AsyncIO.Poller; files: Files.Helpers; path: STRING; ready: BOOLEAN;
+
+PROCEDURE Say(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = 0)
+END Say;
+
+(* Do one step, and say how the task goes on. *)
+PROCEDURE Do(step: Async.Step);
+VAR result: Files.Result;
+BEGIN
+  IF step.outcome = Async.Failed THEN   (* step.value says why, Explain says it in words *)
+    Say(path + ": " + Files.Explain(step)); ready := TRUE; ASSERT(Async.Complete(tasks, step, Async.Failed, step.value) = Async.Ok)
+  ELSE
+    CASE step.context OF
+      Tick:
+      IF ready THEN ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+      ELSE Say("tick"); ASSERT(AsyncIO.Sleep(poller, tasks, step, 1, Tick) = Async.Ok)
+      END
+    | Save:
+      ASSERT(Files.Replace(files, tasks, step, path, BYTES("buy milk\n"::bytes), Files.Durable, AsyncIO.Never, Saved) = Async.Ok)
+    | Saved: ASSERT(Files.ReadAll(files, tasks, step, path, 1000000, AsyncIO.Never, Loaded) = Async.Ok)
+    | Loaded:
+      ASSERT(Files.Take(files, step, result) = Async.Ok); Say("read " + Text.FromInt(LEN(result.data)) + " bytes"); ready := TRUE;
+      ASSERT(Async.Complete(tasks, step, Async.Succeeded, 0) = Async.Ok)
+    END
+  END
+END Do;
+
+PROCEDURE main(): INTEGER;
+VAR step: Async.Step; task, status, result: INTEGER;
+BEGIN
+  IF ~Files.Serve() THEN   (* A copy of this program that helps with files stays in Serve, and then ends. *)
+    IF Process.ArgumentCount() = 0 THEN path := "notes.txt" ELSE ASSERT(Process.Argument(0, path) = Process.Ok) END;
+    ASSERT(Async.Open(tasks, 8) = Async.Ok); ASSERT(AsyncIO.Open(poller) = Async.Ok);
+    ASSERT(Files.Open(files, poller, tasks, 2) = Async.Ok);
+    ASSERT(Async.Spawn(tasks, Tick, task) = Async.Ok); ASSERT(Async.Spawn(tasks, Save, task) = Async.Ok);
+    REPEAT
+      status := Files.Next(files, poller, tasks, AsyncIO.Forever, step); IF status = Async.Ok THEN Do(step) END
+    UNTIL status # Async.Ok;
+    ASSERT(status = Async.Empty); result := ORD(Async.Status(tasks, task) # Async.Succeeded);   (* Nobody waits any more. 1 if the file work failed. *)
+    ASSERT(Files.Close(files, poller, tasks, Patience) = Async.Ok); ASSERT(AsyncIO.Close(poller, tasks) = Async.Ok)
+  END
+RETURN result
+END main;
+END Main.

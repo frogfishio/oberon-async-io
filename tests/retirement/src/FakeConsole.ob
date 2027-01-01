@@ -1,0 +1,21 @@
+(* What a helper uses of Host.Console: the two pipes of the one that works now. *)
+MODULE FakeConsole;
+CONST Room = 400000;
+VAR in, out: ARRAY Room OF BYTE; given, taken, said*: INTEGER;
+
+PROCEDURE Begin*; BEGIN given := 0; taken := 0; said := 0 END Begin;
+PROCEDURE Give*(b: BYTE); BEGIN in[given] := b; INC(given) END Give;
+PROCEDURE Out*(i: INTEGER): BYTE; RETURN out[i] END Out;
+
+PROCEDURE ReadSome*(VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  n := 0; WHILE (n < count) & (taken < given) DO data[start + n] := in[taken]; INC(taken); INC(n) END; IF n = 0 THEN status := 1 END
+RETURN status
+END ReadSome;
+
+PROCEDURE WriteSome*(stream: INTEGER; data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+BEGIN ASSERT(stream = 1); FOR n := 0 TO count - 1 DO out[said] := data[start + n]; INC(said) END; n := count
+RETURN 0
+END WriteSome;
+END FakeConsole.

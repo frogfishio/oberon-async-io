@@ -1,0 +1,83 @@
+(* What a helper uses of IO.Files. It writes down which calls came, in their order. Each file holds its own name; "none" is missing. The calls that `bad` and
+   `worse` name fail with the reason Other, or without one if `worse` is "no reason". *)
+MODULE FakeFiles;
+IMPORT IO, F := IO.Files, Bytes, Text, Managed := Bytes.Managed;
+CONST
+  None* = F.None; InvalidPath* = F.InvalidPath; InvalidLimit* = F.InvalidLimit; Missing* = F.Missing; TooLarge* = F.TooLarge; Other* = F.Other;
+  Validate* = F.Validate; Open* = F.Open; Read* = F.Read; Closing* = F.Closing; Write* = F.Write; Durability* = F.Durability;
+TYPE
+  File* = RECORD reason: INTEGER END; Replacement* = RECORD id: INTEGER END;
+  Report* = RECORD stage*, reason*, closeReason*, cleanupReason*, publication*, errorAt*: INTEGER END;
+VAR log, bad, worse: STRING; content: BYTES; at: INTEGER;
+
+PROCEDURE Fail*(first, second: STRING); BEGIN bad := first; worse := second END Fail;
+
+PROCEDURE Note(name: STRING): BOOLEAN;
+BEGIN log := log + name + ";"
+RETURN (name # bad) & (name # worse)
+END Note;
+
+PROCEDURE Did(VAR f: File; name: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN IF ~Note(name) THEN IF worse # "no reason" THEN f.reason := Other ELSE f.reason := None END; status := IO.Failed END
+RETURN status
+END Did;
+
+(* The calls since this was asked last. *)
+PROCEDURE Calls*(): STRING;
+VAR new: STRING;
+BEGIN new := log; log := ""
+RETURN new
+END Calls;
+
+PROCEDURE Reason*(VAR f: File): INTEGER; RETURN f.reason END Reason;
+
+PROCEDURE OpenRead*(VAR f: File; path: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN content := Text.Encode(path); at := 0; status := Did(f, "read " + path); IF path = "none" THEN f.reason := Missing; status := IO.Failed END
+RETURN status
+END OpenRead;
+
+PROCEDURE Seek*(VAR f: File; offset: INTEGER): INTEGER; BEGIN at := offset RETURN Did(f, "seek") END Seek;
+
+PROCEDURE ReadSome*(VAR f: File; VAR data: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR status: INTEGER; part: Bytes.Range;
+BEGIN
+  n := 0;
+  IF bad = "get" THEN f.reason := Other; status := IO.Failed
+  ELSIF at >= LEN(content) THEN status := IO.End
+  ELSE
+    n := LEN(content) - at; IF n > count THEN n := count END;
+    part.start := at; part.count := n; ASSERT(Managed.CopyFrom(content, part, data, start)); INC(at, n)
+  END
+RETURN status
+END ReadSome;
+
+PROCEDURE Close*(VAR f: File): INTEGER; RETURN Did(f, "close") END Close;
+PROCEDURE OpenAppend*(VAR f: File; path: STRING): INTEGER; RETURN Did(f, "append " + path) END OpenAppend;
+PROCEDURE Sync*(VAR f: File): INTEGER; RETURN Did(f, "sync") END Sync;
+
+PROCEDURE WriteAllRange*(VAR f: File; data: ARRAY OF BYTE; part: Bytes.Range; VAR n: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN status := Did(f, "write " + Text.FromInt(part.count)); n := part.count
+RETURN status
+END WriteAllRange;
+
+PROCEDURE BeginReplace*(VAR r: Replacement; VAR f: File; path: STRING; VAR report: Report): INTEGER;
+BEGIN report.publication := F.NotPublished; report.errorAt := -1
+RETURN Did(f, "new " + path)
+END BeginReplace;
+
+PROCEDURE Ended(name: STRING; VAR report: Report): INTEGER;
+VAR status: INTEGER;
+BEGIN   (* A failure gives each part of the report a number of its own. *)
+  IF Note(name) THEN report.publication := F.Published
+  ELSE report.stage := F.Publish; report.reason := Other; report.closeReason := 1; report.cleanupReason := 2; report.publication := F.Unknown; report.errorAt := 4; status := IO.Failed
+  END
+RETURN status
+END Ended;
+
+PROCEDURE FinishReplace*(VAR r: Replacement; VAR report: Report): INTEGER; RETURN Ended("publish", report) END FinishReplace;
+PROCEDURE FinishDurable*(VAR r: Replacement; VAR report: Report): INTEGER; RETURN Ended("sync and publish", report) END FinishDurable;
+PROCEDURE CancelReplace*(VAR r: Replacement; VAR report: Report): INTEGER; RETURN Ended("cancel", report) END CancelReplace;
+END FakeFiles.

@@ -1,0 +1,226 @@
+(* A model of Host.Events, with the record that Host keeps and the watch that the kernel holds kept apart. They part only after a refused change
+   (status 6). Nothing here is a real system. Statuses: 0 done, 3 nothing ready, 5 closed, 6 refused, 7 in the set already or not in it. *)
+MODULE Fake;
+CONST
+  Streams* = 35;   (* The resources below this are the streams of Cases. *)
+  Most* = 64; Sets = 8; Millisecond* = 1000000; NoLimit = 2147483647;
+  (* What a refused change did all the same: nothing; the watch is gone; the change was made; the watch is gone, and the host knows it. *)
+  Keep* = 0; Lose* = 1; Made* = 2; Drop* = 3;
+  Changes* = 0; Removes* = 1; Creates* = 2; Closes* = 3; Adds* = 4;
+  Spin = 2000;   (* so many calls of Wait in one call of Next are an endless loop *)
+TYPE
+  Handle* = RECORD id*: INTEGER END;   (* 0: closed; the remainder is the number of the resource *)
+  Watch = RECORD record: INTEGER;      (* the identity that Host has in its table, or 0 *)
+    interest, key: INTEGER; named: ARRAY 2 OF INTEGER END;   (* the kernel's; interest 0: none. named: when each side was reported last *)
+VAR
+  now, issued, turn: INTEGER; waits*, refused*, removes*: INTEGER; asleep*, deaf: BOOLEAN;
+  id: ARRAY Most OF INTEGER; ready*: ARRAY Most, 2 OF BOOLEAN;
+  next, effect, pass: ARRAY 5 OF INTEGER;
+  open: ARRAY Sets OF INTEGER; sets: ARRAY Sets, Most OF Watch;
+  lateKey, lateFlags, soon, soonSide, soonAt, only, brief, hurry, often, last, behind, behindSide, mute, blind, room, greedy, amid, amidAt: INTEGER;
+  together: BOOLEAN; extra: ARRAY Most OF INTEGER;
+
+PROCEDURE Refuse*(kind, count, what: INTEGER); BEGIN next[kind] := count; effect[kind] := what END Refuse;
+(* Let so many go through before the refusals begin. *)
+PROCEDURE After*(kind, count: INTEGER); BEGIN pass[kind] := count END After;
+(* Only the changes of this resource are refused; with -1, those of all. *)
+PROCEDURE Only*(resource: INTEGER); BEGIN only := resource + 1 END Only;
+(* How many sets are open. *)
+PROCEDURE Held*(): INTEGER; VAR i, n: INTEGER; BEGIN FOR i := 0 TO Sets - 1 DO INC(n, ORD(open[i] # 0)) END RETURN n END Held;
+(* How many of the resources from this one on are open. *)
+PROCEDURE Left*(first: INTEGER): INTEGER; VAR i, n: INTEGER; BEGIN FOR i := first TO Most - 1 DO INC(n, ORD(id[i] # 0)) END RETURN n END Left;
+PROCEDURE Rest*; BEGIN waits := 0; asleep := FALSE END Rest;
+PROCEDURE Pass*(milliseconds: INTEGER); BEGIN INC(now, milliseconds * Millisecond) END Pass;
+(* From now on each Wait fails, or none. *)
+PROCEDURE Deafen*(is: BOOLEAN); BEGIN deaf := is END Deafen;
+PROCEDURE Monotonic*(): INTEGER; RETURN now END Monotonic;
+PROCEDURE Mark*(resource, side: INTEGER; is: BOOLEAN); BEGIN ready[resource, side] := is END Mark;
+(* An event that the kernel handed out before, and that arrives only at the next Wait. *)
+PROCEDURE Late*(key, flags: INTEGER); BEGIN lateKey := key; lateFlags := flags END Late;
+(* The resource gets ready after so many milliseconds of waiting. *)
+PROCEDURE Soon*(resource, side, milliseconds: INTEGER); BEGIN soon := resource; soonSide := side; soonAt := now + milliseconds * Millisecond END Soon;
+
+(* So much time is over without a Wait. *)
+PROCEDURE Later*(milliseconds: INTEGER);
+BEGIN Pass(milliseconds); IF (soonAt > 0) & (soonAt <= now) THEN ready[soon, soonSide] := TRUE; soonAt := 0 END
+END Later;
+
+(* The resource gets ready right after the next Wait that names nothing. *)
+PROCEDURE Follow*(resource, side: INTEGER); BEGIN behind := resource + 1; behindSide := side END Follow;
+(* Both sides of a resource are named at once, as epoll does, or one after the other, as kqueue does. *)
+PROCEDURE Together*(is: BOOLEAN); BEGIN together := is END Together;
+(* These flags come with each event of the resource: 4 an error, 8 hung up. They are an event of their own, too, for whoever watches it for anything. *)
+PROCEDURE Extra*(resource, flags: INTEGER); BEGIN extra[resource] := flags END Extra;
+(* So many calls of Wait are refused, of those that ask in the second set about one handle, which AsyncIO puts there with the key 1. *)
+PROCEDURE Blind*(count: INTEGER); BEGIN blind := count END Blind;
+(* The resource gets ready to read in the Wait with this number since Rest, and is named before all others. *)
+PROCEDURE Amid*(resource, wait: INTEGER); BEGIN amid := resource; amidAt := wait END Amid;
+(* The set that was opened as the first (0) or second (1) one gives nothing back; with -1, all do. *)
+PROCEDURE Greedy*(set: INTEGER); BEGIN greedy := set + 1 END Greedy;
+(* The system has room for so many open sets; with 0, for all. *)
+PROCEDURE Room*(sets: INTEGER); BEGIN room := sets END Room;
+(* The system does not let anybody watch this resource to write to it, as macOS does with a child; with -1, there is none. *)
+PROCEDURE Mute*(resource: INTEGER); BEGIN mute := resource + 1 END Mute;
+
+(* The resource is named once more, and then not ready any more. *)
+PROCEDURE Brief*(resource: INTEGER); BEGIN brief := resource + 1 END Brief;
+(* While it is ready to read, this resource is named again after each of the others. It has just been named. *)
+PROCEDURE Often*(resource: INTEGER); BEGIN often := resource + 1; last := resource END Often;
+(* Each Wait takes so many milliseconds, even with 0, and Soon can come in between. *)
+PROCEDURE Hurry*(milliseconds: INTEGER); BEGIN hurry := milliseconds END Hurry;
+
+PROCEDURE Open*(resource: INTEGER; VAR handle: Handle);
+BEGIN INC(issued); id[resource] := issued * Most + resource; handle.id := id[resource]; ready[resource, 0] := FALSE; ready[resource, 1] := FALSE; extra[resource] := 0
+END Open;
+
+PROCEDURE Alive*(VAR handle: Handle): BOOLEAN; RETURN (handle.id # 0) & (id[handle.id MOD Most] = handle.id) END Alive;
+
+(* A closed resource leaves all sets, in the table and in the kernel. *)
+PROCEDURE Shut*(VAR handle: Handle);
+VAR s, r: INTEGER;
+BEGIN
+  IF Alive(handle) THEN r := handle.id MOD Most; id[r] := 0; FOR s := 0 TO Sets - 1 DO sets[s, r].record := 0; sets[s, r].interest := 0 END END;
+  handle.id := 0
+END Shut;
+
+PROCEDURE Refused(kind, resource: INTEGER): BOOLEAN;
+VAR is: BOOLEAN;
+BEGIN
+  IF (only # 0) & (resource >= 0) & (resource + 1 # only) THEN
+  ELSIF (next[kind] > 0) & (pass[kind] > 0) THEN DEC(pass[kind]) ELSE is := next[kind] > 0; IF is THEN DEC(next[kind]); INC(refused) END END
+RETURN is
+END Refused;
+
+PROCEDURE Index(VAR set: Handle): INTEGER;
+VAR i: INTEGER;
+BEGIN i := Sets - 1; WHILE (i >= 0) & ((set.id = 0) OR (open[i] # set.id)) DO DEC(i) END
+RETURN i
+END Index;
+
+PROCEDURE Create*(VAR set: Handle): INTEGER;
+VAR i, r, status: INTEGER;
+BEGIN
+  IF set.id # 0 THEN status := 8 ELSIF Refused(Creates, -1) OR (room > 0) & (Held() >= room) THEN status := 6
+  ELSE
+    i := 0; WHILE open[i] # 0 DO INC(i) END; INC(issued); open[i] := issued; set.id := issued; status := 0;
+    FOR r := 0 TO Most - 1 DO sets[i, r].record := 0; sets[i, r].interest := 0 END
+  END
+RETURN status
+END Create;
+
+(* As Host promises, the set is closed and the handle is given up also if this fails. *)
+PROCEDURE Close*(VAR set: Handle): INTEGER;
+VAR i, status: INTEGER;
+BEGIN i := Index(set); IF i < 0 THEN status := 5 ELSE open[i] := 0; IF Refused(Closes, -1) THEN status := 6 END END; set.id := 0
+RETURN status
+END Close;
+
+(* What the kernel watches a resource for, over all open sets; and the key of that. *)
+PROCEDURE Watched*(resource: INTEGER): INTEGER;
+VAR s, sum: INTEGER;
+BEGIN FOR s := 0 TO Sets - 1 DO IF open[s] # 0 THEN sum := sum + sets[s, resource].interest END END
+RETURN sum
+END Watched;
+
+PROCEDURE Key*(resource: INTEGER): INTEGER;
+VAR s, key: INTEGER;
+BEGIN FOR s := 0 TO Sets - 1 DO IF (open[s] # 0) & (sets[s, resource].interest # 0) THEN key := sets[s, resource].key END END
+RETURN key
+END Key;
+
+PROCEDURE Put(s, r, interest, key: INTEGER);
+BEGIN sets[s, r].interest := interest; sets[s, r].key := key; INC(turn); sets[s, r].named[0] := turn; sets[s, r].named[1] := turn
+END Put;
+
+(* The system puts this resource behind all others. *)
+PROCEDURE Behind*(resource: INTEGER);
+VAR s: INTEGER;
+BEGIN FOR s := 0 TO Sets - 1 DO INC(turn, 2); sets[s, resource].named[0] := turn - 1; sets[s, resource].named[1] := turn END
+END Behind;
+
+PROCEDURE Change(VAR set, handle: Handle; interest, key, op: INTEGER): INTEGER;
+VAR status, s, r, kind: INTEGER;
+BEGIN
+  s := Index(set); r := handle.id MOD Most;
+  IF s < 0 THEN status := 5 ELSIF deaf THEN status := 6
+  ELSIF ~Alive(handle) THEN status := 5
+  ELSIF (sets[s, r].record = handle.id) = (op = 0) THEN status := 7
+  ELSIF (op < 2) & (interest >= 2) & (mute = r + 1) THEN status := 6
+  ELSIF op = 0 THEN
+    IF Refused(Adds, r) THEN status := 6; IF effect[Adds] = Made THEN Put(s, r, interest, key) END
+    ELSE sets[s, r].record := handle.id; Put(s, r, interest, key)
+    END
+  ELSE
+    IF op = 1 THEN kind := Changes ELSE kind := Removes; INC(removes) END;
+    IF (op = 2) & (greedy = s + 1) THEN status := 6
+    ELSIF Refused(kind, r) THEN
+      status := 6;
+      IF effect[kind] >= Lose THEN IF effect[kind] # Made THEN sets[s, r].interest := 0 END; IF effect[kind] = Drop THEN sets[s, r].record := 0 END END;
+      IF (effect[kind] = Made) & (op = 1) THEN Put(s, r, interest, key) END
+    ELSIF op = 1 THEN Put(s, r, interest, key)
+    ELSE sets[s, r].record := 0; sets[s, r].interest := 0
+    END
+  END
+RETURN status
+END Change;
+
+PROCEDURE Add*(VAR set, handle: Handle; interest, key: INTEGER): INTEGER; RETURN Change(set, handle, interest, key, 0) END Add;
+PROCEDURE Modify*(VAR set, handle: Handle; interest, key: INTEGER): INTEGER; RETURN Change(set, handle, interest, key, 1) END Modify;
+PROCEDURE Remove*(VAR set, handle: Handle): INTEGER; RETURN Change(set, handle, 0, 0, 2) END Remove;
+
+(* One side of one resource, as kqueue does; the one that was not reported for longest comes first. *)
+PROCEDURE Pick(s: INTEGER; VAR key, flags: INTEGER): BOOLEAN;
+VAR r, side, best, bestSide: INTEGER;
+BEGIN
+  best := -1;
+  FOR r := 0 TO Most - 1 DO
+    FOR side := 0 TO 1 DO
+      IF ODD(sets[s, r].interest DIV (side + 1)) & (ready[r, side] OR (extra[r] # 0)) & ((best < 0) OR (sets[s, r].named[side] < sets[s, best].named[bestSide])) THEN
+        best := r; bestSide := side
+      END
+    END
+  END;
+  r := often - 1; IF (often > 0) & (last # r) & ODD(sets[s, r].interest) & ready[r, 0] THEN best := r; bestSide := 0 END; last := best;
+  IF best >= 0 THEN key := sets[s, best].key; flags := ORD(ready[best, bestSide]) * (bestSide + 1) + extra[best];
+    IF together & (bestSide = 0) & (sets[s, best].interest = 3) & ready[best, 1] THEN INC(flags, 2) END;
+    IF together & (bestSide = 1) & (sets[s, best].interest = 3) & ready[best, 0] THEN INC(flags) END;
+    INC(turn); sets[s, best].named[bestSide] := turn;
+    IF best + 1 = brief THEN ready[best, bestSide] := FALSE; brief := 0 END
+  END
+RETURN best >= 0
+END Pick;
+
+(* Is there one handle in this set, with the key 1? *)
+PROCEDURE Asks(s: INTEGER): BOOLEAN;
+VAR r: INTEGER; is: BOOLEAN;
+BEGIN IF s >= 0 THEN FOR r := 0 TO Most - 1 DO is := is OR (sets[s, r].interest # 0) & (sets[s, r].key = 1) END END
+RETURN is
+END Asks;
+
+PROCEDURE Wait*(VAR set: Handle; milliseconds: INTEGER; VAR key, flags: INTEGER): INTEGER;
+VAR status, s, i: INTEGER;
+BEGIN
+  IF hurry > 0 THEN
+    Pass(hurry);
+    IF (soonAt > 0) & (soonAt <= now) THEN   (* What gets ready goes behind what is ready already. *)
+      ready[soon, soonSide] := TRUE; INC(turn); FOR i := 0 TO Sets - 1 DO sets[i, soon].named[soonSide] := turn END; soonAt := 0
+    END
+  END;
+  INC(waits); ASSERT(waits < Spin);
+  IF waits = amidAt THEN ready[amid, 0] := TRUE; amidAt := 0; FOR i := 0 TO Sets - 1 DO sets[i, amid].named[0] := 0 END END;
+  s := Index(set); key := 0; flags := 0;
+  IF s < 0 THEN status := 5 ELSIF deaf THEN status := 6
+  ELSIF (blind > 0) & Asks(s) THEN DEC(blind); status := 6
+  ELSIF lateKey # 0 THEN key := lateKey; flags := lateFlags; lateKey := 0
+  ELSIF Pick(s, key, flags) THEN status := 0
+  ELSIF (soonAt > 0) & (soonAt - now <= milliseconds * Millisecond) THEN
+    (* Whoever waits for something else, or for nothing, still waits to the end. *)
+    ready[soon, soonSide] := TRUE; milliseconds := milliseconds * Millisecond + now;
+    IF Pick(s, key, flags) THEN status := 0; now := soonAt ELSE status := 3; now := milliseconds END; soonAt := 0
+  ELSE
+    status := 3; IF milliseconds = NoLimit THEN asleep := TRUE; status := 6 ELSE Pass(milliseconds) END   (* nothing will ever come *)
+  END;
+  IF (status = 3) & (behind > 0) THEN ready[behind - 1, behindSide] := TRUE; behind := 0 END
+RETURN status
+END Wait;
+END Fake.

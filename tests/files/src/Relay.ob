@@ -1,0 +1,117 @@
+(* A disk that hangs, and a helper that dies, without the help of the system. While there is a file `relay`, each helper that AsyncIO.Files starts is a relay.
+   It starts a true helper, hands on the messages in both directions, and obeys the orders of Kit:
+
+     gate   while it says shut, no byte goes on to the true helper. "soon": it goes on a moment later.
+     kill   one byte more: kill the true helper and end, whatever it has.
+     after  one byte more: the same, but only after the answer to the next job that comes.
+
+   It leaves a byte in `hello` when it has begun, and one in `ended` at the end, when the true helper is gone. If it dies by an order, that byte comes only when
+   it is gone itself: a mourner writes it, which sees that by the end of its input. So nothing can be handed to the relay any more. *)
+MODULE Relay;
+IMPORT AsyncIO, Files := AsyncIO.Files, Frames := AsyncIO.Files.Frames, Helper := AsyncIO.Files.Helper, C := Host.Console, H := Host.Workers, Kit;
+
+CONST Again = 3; Sign = "/.//././/./";   (* in the name of a true helper, which is named twice as one *)
+
+VAR block: ARRAY Frames.Block OF BYTE; child, reader, writer: H.Handle; kill, after: INTEGER; alive: BOOLEAN;
+    late: BOOLEAN;   (* it has waited for a moment already *)
+
+(* Is this process the true helper of a relay? *)
+PROCEDURE Inner(): BOOLEAN;
+VAR name: STRING; i, k: INTEGER; found: BOOLEAN;
+BEGIN
+  name := Kit.Program();
+  FOR i := 0 TO LEN(name) - LEN(Sign) DO
+    k := 0; WHILE (k < LEN(Sign)) & (name[i + k] = Sign[k]) DO INC(k) END; found := found OR (k = LEN(Sign))
+  END
+RETURN found
+END Inner;
+
+PROCEDURE Asked*(): BOOLEAN;
+RETURN Files.IsHelper() & ~Inner() & Kit.Exists("relay")
+END Asked;
+
+(* Wait at the gate. An order to die that was there before the gate opened is always seen. If the tests have failed, nobody opens it any more: then end. *)
+PROCEDURE Hold;
+VAR open: BOOLEAN; end: INTEGER;
+BEGIN
+  end := Kit.Later();
+  REPEAT
+    open := ~Kit.Exists("gate");
+    IF (Kit.Size("kill") # kill) OR (AsyncIO.Now() >= end) THEN alive := FALSE
+    ELSIF ~open THEN IF Kit.Holds("gate", BYTES("soon"::bytes)) THEN IF ~late THEN Kit.Pause(400); late := TRUE END; open := TRUE ELSE Kit.Pause(3) END
+    END
+  UNTIL open OR ~alive
+END Hold;
+
+(* To the program. If that is gone, the end of the input says so soon. *)
+PROCEDURE Up(data: ARRAY OF BYTE; count: INTEGER);
+VAR at, n, rc: INTEGER;
+BEGIN WHILE (at < count) & (rc = 0) DO rc := C.WriteSome(1, data, at, count - at, n); INC(at, n) END
+END Up;
+
+PROCEDURE Down(data: ARRAY OF BYTE; count: INTEGER);
+VAR at, n, rc: INTEGER;
+BEGIN
+  WHILE alive & (at < count) DO
+    rc := H.WriteSome(writer, data, at, count - at, n); INC(at, n); IF rc = Again THEN Kit.Pause(1) ELSIF rc # 0 THEN alive := FALSE END
+  END
+END Down;
+
+PROCEDURE FromInner(VAR data: ARRAY OF BYTE; count: INTEGER);
+VAR at, n, rc: INTEGER;
+BEGIN
+  WHILE alive & (at < count) DO
+    rc := H.ReadSome(reader, data, at, count - at, n); INC(at, n); IF rc = Again THEN Kit.Pause(1) ELSIF rc # 0 THEN alive := FALSE END
+  END
+END FromInner;
+
+(* Hand on messages of the true helper, up to one of this kind. *)
+PROCEDURE Answers(last: INTEGER);
+VAR h: Frames.Header; f: Frames.Frame;
+BEGIN
+  REPEAT
+    FromInner(h, Frames.Size); IF alive THEN ASSERT(Frames.Get(h, f)); FromInner(block, f.length) END;
+    IF alive THEN Up(h, Frames.Size); Up(block, f.length) END
+  UNTIL ~alive OR (f.kind = last)
+END Answers;
+
+(* `count` bytes of a job. FALSE at the end of the input. *)
+PROCEDURE HandOn(VAR data: ARRAY OF BYTE; count: INTEGER): BOOLEAN;
+VAR n, rc, part: INTEGER;
+BEGIN
+  WHILE alive & (count > 0) & (rc = 0) DO
+    part := count; IF part > LEN(data) THEN part := LEN(data) END;
+    rc := C.ReadSome(data, 0, part, n); IF rc = 0 THEN Hold; Down(data, n); DEC(count, n) END
+  END
+RETURN alive & (count = 0)
+END HandOn;
+
+PROCEDURE Job(): BOOLEAN;
+VAR h: Frames.Header; f: Frames.Frame; at, n, rc: INTEGER; ok, last: BOOLEAN;
+BEGIN
+  WHILE (at < Frames.Size) & (rc = 0) DO rc := C.ReadSome(h, at, Frames.Size - at, n); INC(at, n) END;
+  IF at = Frames.Size THEN
+    (* The order was there before the job that it is for. After the answer it could be one for the next job. *)
+    ASSERT(Frames.Get(h, f)); last := Kit.Size("after") # after; Hold; Down(h, Frames.Size); IF (f.kind = Frames.Replace) OR (f.kind = Frames.Append) THEN INC(f.length, f.b) END;
+    IF HandOn(block, f.length) THEN Answers(Frames.Answer); ok := alive; IF last THEN alive := FALSE; ok := FALSE END END
+  END
+RETURN ok
+END Job;
+
+(* "mourner" is the only argument. *)
+PROCEDURE Mourn*;
+VAR n: INTEGER;
+BEGIN WHILE C.ReadSome(block, 0, 1, n) = 0 DO END; Kit.Mark("ended")
+END Mourn;
+
+PROCEDURE Run*;
+VAR code, rc: INTEGER;
+BEGIN
+  kill := Kit.Size("kill"); after := Kit.Size("after"); alive := TRUE;
+  ASSERT(H.Spawn(child, reader, writer, Helper.Called(Kit.Program()), Helper.Marker) = 0); Answers(Frames.Hello); Kit.Mark("hello");
+  WHILE Job() DO END;
+  IF ~alive THEN rc := H.Kill(child) END;
+  rc := H.Close(writer); rc := H.Close(reader); WHILE H.Reap(child, code) = Again DO Kit.Pause(1) END;
+  IF alive THEN Kit.Mark("ended") ELSE ASSERT(H.Spawn(child, reader, writer, Kit.Program(), "mourner") = 0) END   (* `writer` is closed by the end of this process. *)
+END Run;
+END Relay.

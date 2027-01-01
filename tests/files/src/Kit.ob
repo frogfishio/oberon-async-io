@@ -1,0 +1,230 @@
+(* What the tests of files share. All their files are in the folder files-test in the current one, which each suite makes and removes. *)
+MODULE Kit;
+IMPORT Async, AsyncIO, Files := AsyncIO.Files, Bytes, Managed := Bytes.Managed, IO, F := IO.Files, D := IO.Directories, Console := IO.Console,
+       E := Host.Events, Process, Text;
+
+CONST Second* = 1000; Patience* = 40 * Second; Runner = 7; Folder* = "files-test";
+
+(* What an importer may change must be behind a pointer. *)
+TYPE Loop* = POINTER TO RECORD tasks*: Async.Runtime; poller*: AsyncIO.Poller; files*: Files.Helpers END;
+
+VAR it*: Loop; block: ARRAY 262144 OF BYTE; seen: INTEGER;
+
+PROCEDURE Say*(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Say;
+
+PROCEDURE Program*(): STRING;
+VAR name: STRING;
+BEGIN ASSERT(Process.ProgramName(name) = Process.Ok)
+RETURN name
+END Program;
+
+(* ---- The folder ---- *)
+
+PROCEDURE At*(name: STRING): STRING;
+RETURN Folder + "/" + name
+END At;
+
+PROCEDURE Exists*(name: STRING): BOOLEAN;
+VAR present: BOOLEAN; why: INTEGER;
+BEGIN ASSERT(D.CheckExists(At(name), present, why) = IO.Ok)
+RETURN present
+END Exists;
+
+(* The size of a file, 0 if there is none. *)
+PROCEDURE Size*(name: STRING): INTEGER;
+VAR info: D.Info; why: INTEGER;
+BEGIN IF D.Inspect(At(name), info, why) # IO.Ok THEN ASSERT(why = D.Missing); info.size := 0 END
+RETURN info.size
+END Size;
+
+PROCEDURE Write*(name: STRING; data: BYTES);
+VAR report: F.Report;
+BEGIN ASSERT(F.Replace(At(name), data, report) = IO.Ok)
+END Write;
+
+(* The file as IO.Files sees it. *)
+PROCEDURE Holds*(name: STRING; data: BYTES): BOOLEAN;
+VAR now: BYTES; report: F.Report;
+RETURN (F.ReadAll(At(name), 100000000, now, report) = IO.Ok) & (now = data)
+END Holds;
+
+(* One byte more, from whatever process. *)
+PROCEDURE Mark*(name: STRING);
+VAR f: F.File; n: INTEGER;
+BEGIN ASSERT(F.OpenAppend(f, At(name)) = IO.Ok); ASSERT(F.WriteAll(f, "x"::bytes, n) = IO.Ok); ASSERT(F.Close(f) = IO.Ok)
+END Mark;
+
+PROCEDURE Remove*(name: STRING);
+VAR why: INTEGER;
+BEGIN IF Exists(name) THEN ASSERT(F.Remove(At(name), why) = IO.Ok) END
+END Remove;
+
+(* Remove what is in a folder, and then the folder. A link is removed, not followed. *)
+PROCEDURE Clear(path: STRING);
+VAR c: D.Cursor; entry: D.Entry; why: INTEGER;
+BEGIN
+  ASSERT(D.Open(c, path) = IO.Ok);
+  WHILE D.Next(c, entry) DO
+    IF entry.kind = D.Directory THEN Clear(path + "/" + entry.name) ELSE ASSERT(F.Remove(path + "/" + entry.name, why) = IO.Ok) END
+  END;
+  ASSERT(D.Close(c) = IO.Ok); ASSERT(D.Remove(path, why) = IO.Ok)
+END Clear;
+
+PROCEDURE Enter*;
+VAR why: INTEGER;
+BEGIN
+  IF D.Create(Folder, why) # IO.Ok THEN
+    Say("The tests make the folder " + Folder + " here. It is there already, or it cannot be made."); ASSERT(FALSE)
+  END
+END Enter;
+
+PROCEDURE Leave*;
+BEGIN Clear(Folder)
+END Leave;
+
+(* There is nothing in the folder but these. A blank stands before and after each name. *)
+PROCEDURE Only*(names: STRING);
+VAR c: D.Cursor; entry: D.Entry;
+BEGIN
+  ASSERT(D.Open(c, Folder) = IO.Ok);
+  WHILE D.Next(c, entry) DO IF ~Text.Contains(names, " " + entry.name + " ") THEN Say("left: " + entry.name); ASSERT(FALSE) END END;
+  ASSERT(D.Close(c) = IO.Ok)
+END Only;
+
+(* ---- Time ---- *)
+
+(* The whole program waits. *)
+PROCEDURE Pause*(milliseconds: INTEGER);
+VAR set: E.Handle; key, flags, rc: INTEGER;
+BEGIN ASSERT(E.Create(set) = 0); rc := E.Wait(set, milliseconds, key, flags); ASSERT(E.Close(set) = 0)
+END Pause;
+
+(* Wait until a file has at least so many bytes. *)
+PROCEDURE Until*(name: STRING; size: INTEGER);
+VAR end: INTEGER;
+BEGIN end := AsyncIO.Later(Patience); WHILE Size(name) < size DO ASSERT(AsyncIO.Now() < end); Pause(10) END
+END Until;
+
+PROCEDURE Later*(): INTEGER;
+RETURN AsyncIO.Later(Patience)
+END Later;
+
+(* ---- Orders to the relays, see Relay ---- *)
+
+(* The disk hangs. *)
+PROCEDURE Stop*;
+BEGIN Write("gate", BYTES("shut"::bytes))
+END Stop;
+
+PROCEDURE Go*;
+BEGIN Remove("gate")
+END Go;
+
+(* It goes on a moment later, while this program does something else. *)
+PROCEDURE Soon*;
+BEGIN Write("gate", BYTES("soon"::bytes))
+END Soon;
+
+(* So many relays have a job, and they are stopped. They die with it. Those that start later work. *)
+PROCEDURE Kill*(relays: INTEGER);
+VAR before: INTEGER;
+BEGIN before := Size("ended"); Mark("kill"); Until("ended", before + relays); Go
+END Kill;
+
+(* ---- The program ---- *)
+
+PROCEDURE Descriptors*(): INTEGER;
+VAR c: D.Cursor; entry: D.Entry; n: INTEGER;
+BEGIN
+  IF D.Open(c, "/proc/self/fd") # IO.Ok THEN ASSERT(D.Open(c, "/dev/fd") = IO.Ok) END;
+  WHILE D.Next(c, entry) DO INC(n) END; ASSERT(D.Close(c) = IO.Ok)
+RETURN n
+END Descriptors;
+
+(* `count` bytes of all values, others for each seed. *)
+PROCEDURE Pattern*(count, seed: INTEGER): BYTES;
+VAR i: INTEGER; value: BYTES;
+BEGIN
+  FOR i := 0 TO count - 1 DO block[i] := (i * 7 + i DIV 256 * 13 + i DIV 65536 * 29 + seed) MOD 256 END;
+  ASSERT(Managed.Freeze(block, count, value) = Managed.Ok)
+RETURN value
+END Pattern;
+
+PROCEDURE Part*(data: BYTES; start, count: INTEGER): BYTES;
+VAR part: Bytes.Range; value: BYTES;
+BEGIN
+  part.start := start; part.count := count; ASSERT(Managed.CopyFrom(data, part, block, 0)); ASSERT(Managed.Freeze(block, count, value) = Managed.Ok)
+RETURN value
+END Part;
+
+PROCEDURE Forget*;
+BEGIN FREE(it); it := NIL
+END Forget;
+
+(* The runtime and the poller, before the helpers. *)
+PROCEDURE Ready*;
+BEGIN
+  IF it = NIL THEN NEW(it) END; seen := Descriptors(); ASSERT(Async.Open(it.tasks, 2000) = Async.Ok); ASSERT(AsyncIO.Open(it.poller) = Async.Ok)
+END Ready;
+
+PROCEDURE Open*(helpers: INTEGER);
+BEGIN Ready; ASSERT(Files.Open(it.files, it.poller, it.tasks, helpers) = Async.Ok)
+END Open;
+
+(* All is closed, and nothing is left: no open file, no task. `run.capt` looks for processes. *)
+PROCEDURE Shut*;
+VAR ended: Async.Result;
+BEGIN
+  ASSERT(AsyncIO.Close(it.poller, it.tasks) = Async.Ok); ASSERT(Async.Active(it.tasks) = 0); ASSERT(Descriptors() = seen);
+  ASSERT(Async.Shutdown(it.tasks) = Async.Ok); ASSERT(Async.Drain(it.tasks, ended) = Async.Closed); Go
+END Shut;
+
+PROCEDURE Close*;
+BEGIN ASSERT(Files.Close(it.files, it.poller, it.tasks, Patience) = Async.Ok); Shut
+END Close;
+
+(* ---- Tasks ---- *)
+
+(* A new task, which runs now. *)
+PROCEDURE Start*(VAR out: Async.Step);
+VAR task: INTEGER;
+BEGIN
+  ASSERT(Async.Spawn(it.tasks, Runner, task) = Async.Ok); ASSERT(Files.Next(it.files, it.poller, it.tasks, Patience, out) = Async.Ok); ASSERT(out.id = task)
+END Start;
+
+PROCEDURE End*(ended: Async.Step);
+VAR result: Async.Result;
+BEGIN ASSERT(Async.Complete(it.tasks, ended, Async.Succeeded, 0) = Async.Ok); ASSERT(Async.Take(it.tasks, ended.id, result) = Async.Ok)
+END End;
+
+(* The next step is one of this task, with this outcome. *)
+PROCEDURE Expect*(VAR task: Async.Step; context, outcome, value: INTEGER);
+VAR step: Async.Step;
+BEGIN
+  ASSERT(Files.Next(it.files, it.poller, it.tasks, Patience, step) = Async.Ok); ASSERT(step.id = task.id); ASSERT(step.context = context);
+  IF (step.outcome # outcome) OR (step.value # value) THEN Say(Text.FromInt(step.outcome) + " " + Text.FromInt(step.value) + ": " + Files.Explain(step)) END;
+  ASSERT((step.outcome = outcome) & (step.value = value)); task := step
+END Expect;
+
+(* Let a task rest, and let it go on: only one can run at a time. *)
+PROCEDURE Park*(task: Async.Step);
+BEGIN ASSERT(Async.Suspend(it.tasks, task, 77) = Async.Ok)
+END Park;
+
+PROCEDURE Resume*(VAR task: Async.Step);
+BEGIN ASSERT(Async.Resume(it.tasks, task.id, Async.Succeeded, 0) = Async.Ok); Expect(task, 77, Async.Succeeded, 0)
+END Resume;
+
+(* Let the helpers work for so many milliseconds. No task goes on. If no task waits for anything, Empty comes at once, and also when helpers have much to do. *)
+PROCEDURE Quiet*(milliseconds: INTEGER);
+VAR step: Async.Step; until, left: INTEGER;
+BEGIN
+  step.id := -5; until := AsyncIO.Later(milliseconds); left := milliseconds;
+  WHILE left >= 0 DO
+    ASSERT(Files.Next(it.files, it.poller, it.tasks, left, step) = Async.Empty); ASSERT(step.id = -5);
+    left := (until - AsyncIO.Now()) DIV 1000000; IF left > 0 THEN Pause(1) END
+  END
+END Quiet;
+END Kit.

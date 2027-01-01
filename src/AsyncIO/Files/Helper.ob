@@ -1,0 +1,240 @@
+(** Only for AsyncIO.Files: what a helper does. It is a copy of the program that does one file job after another with IO.Files. Your program calls
+    AsyncIO.Files.Serve and never needs this. *)
+MODULE AsyncIO.Files.Helper;
+IMPORT Frames := AsyncIO.Files.Frames, IO, Files := IO.Files, Directories := IO.Directories, Binary, Bytes, Managed := Bytes.Managed,
+       Process, Text, C := Host.Console;
+
+CONST
+  (** The only argument of a helper. *)
+  Marker* = "--oberon-async-io-file-helper";
+  (* In the name under which a helper is started. It leads to the same file, and nobody types it. *)
+  Sign = "/.//./";
+
+(* Used by a helper, and by its program when it looks for the Marker. *)
+VAR block: ARRAY Frames.Block OF BYTE;
+
+(** The name under which AsyncIO.Files starts this program file as a helper. *)
+PROCEDURE Called*(program: STRING): STRING;
+VAR folder, name: STRING; i, last: INTEGER;
+BEGIN
+  last := -1; FOR i := 0 TO LEN(program) - 1 DO IF program[i] = "/" THEN last := i END END; IF last < 0 THEN folder := "." END;
+  FOR i := 0 TO LEN(program) - 1 DO IF i < last THEN folder := folder + STR(program[i]) ELSIF i > last THEN name := name + STR(program[i]) END END
+RETURN folder + Sign + name
+END Called;
+
+(** Is the Marker the only argument? If this process is no helper all the same, somebody has lost the name of one on the way, such as a script. It runs as
+    any other program, but it must not start helpers, or these could start more in the same way without an end. *)
+PROCEDURE Marked*(): BOOLEAN;
+VAR text: STRING;
+RETURN (Process.ArgumentCount() = 1) & (Process.Argument(0, text) = Process.Ok) & (text = Marker)
+END Marked;
+
+(** Is this process a helper? The argument alone does not make it one: a helper writes the files that its input names, and somebody who may choose the
+    arguments and the input of a program must not get that by it. Only who starts it chooses its name, too. *)
+PROCEDURE IsHelper*(): BOOLEAN;
+VAR name: STRING;
+RETURN Marked() & (Process.ProgramName(name) = Process.Ok)
+       & Text.Contains(name, Sign)
+END IsHelper;
+
+(* ---- Which file to start ---- *)
+
+(** Does this file hold the Marker? Every program with this module does, so nothing else is ever started under a false name. A script counts only
+    with `scripts`: the program that it starts mostly does not get the name of a helper, and runs as if the user had started it. *)
+PROCEDURE Holds*(path: STRING; scripts: BOOLEAN): BOOLEAN;
+VAR f: Files.File; info: Directories.Info; found, script, begun: BOOLEAN; size, have, n, at, i, why: INTEGER;
+  mark: ARRAY 64 OF BYTE;   (* LIMITS.md#search-for-the-program *)
+BEGIN
+  size := LEN(Marker); FOR i := 0 TO size - 1 DO mark[i] := ORD(Marker[i]) END;
+  (* To open a named pipe could take for ever. *)
+  IF (Directories.Inspect(path, info, why) = IO.Ok) & ((info.kind = Directories.Regular) OR (info.kind = Directories.Link))
+      & (Files.OpenRead(f, path) = IO.Ok) THEN
+    WHILE ~found & ~script & (Files.ReadSome(f, block, have, LEN(block) - have, n) = IO.Ok) DO
+      INC(have, n); at := 0; IF ~begun & (have >= 2) THEN begun := TRUE; script := ~scripts & (block[0] = ORD("#")) & (block[1] = ORD("!")) END;   (* LIMITS.md#search-for-the-program *)
+      WHILE ~found & ~script & (at + size <= have) DO
+        i := 0; WHILE (i < size) & (block[at + i] = mark[i]) DO INC(i) END;
+        found := i = size; INC(at)
+      END;
+      FOR i := at TO have - 1 DO block[i - at] := block[i] END;   (* The mark can go on in the next piece. *)
+      DEC(have, at)
+    END;
+    why := Files.Close(f)
+  END
+RETURN found
+END Holds;
+
+(** The file of this program, or "". The system only says under which name it was started. A name without "/" was found through PATH, so look there in
+    the same order. It can be the name of a script that starts this program and hands its own name on, if that says so with the Marker. If it loses the name of a
+    helper all the same, Marked says so, and that process starts no helpers. *)
+PROCEDURE Program*(): STRING;
+VAR name, path, folder, found: STRING; i: INTEGER; bare: BOOLEAN;
+BEGIN
+  IF (Process.ProgramName(name) = Process.Ok) & (name # "") THEN
+    bare := TRUE; FOR i := 0 TO LEN(name) - 1 DO IF name[i] = "/" THEN bare := FALSE END END;
+    IF ~bare THEN IF Holds(name, TRUE) THEN found := name END
+    ELSIF Process.Environment("PATH", path) = Process.Ok THEN
+      i := 0;
+      REPEAT
+        folder := ""; WHILE (i < LEN(path)) & (path[i] # ":") DO folder := folder + STR(path[i]); INC(i) END; INC(i);
+        IF folder = "" THEN folder := "." END;
+        IF Holds(folder + "/" + name, TRUE) THEN found := folder + "/" + name END
+      UNTIL (found # "") OR (i > LEN(path))
+    END
+  END
+RETURN found
+END Program;
+
+(* ---- Messages ---- *)
+
+PROCEDURE Receive(VAR data: ARRAY OF BYTE; count: INTEGER): BOOLEAN;
+VAR at, n, rc: INTEGER;
+BEGIN
+  WHILE (at < count) & (rc = 0) DO rc := C.ReadSome(data, at, count - at, n); INC(at, n) END
+RETURN at = count
+END Receive;
+
+PROCEDURE Send(data: ARRAY OF BYTE; count: INTEGER): BOOLEAN;
+VAR at, n, rc: INTEGER;
+BEGIN
+  n := 1; WHILE (at < count) & (rc = 0) & (n > 0) DO rc := C.WriteSome(1, data, at, count - at, n); INC(at, n) END
+RETURN at = count
+END Send;
+
+PROCEDURE Piece(id, count: INTEGER): BOOLEAN;
+VAR header: Frames.Header;
+BEGIN Frames.Put(header, Frames.Data, id, 0, 0, count)
+RETURN (count = 0) OR Send(header, Frames.Size) & Send(block, count)
+END Piece;
+
+PROCEDURE Answer(id, status, count: INTEGER; report: Files.Report): BOOLEAN;
+VAR header: Frames.Header; body: ARRAY Frames.ReportSize OF BYTE; i: INTEGER;
+BEGIN
+  Frames.Put(header, Frames.Answer, id, status, count, Frames.ReportSize);
+  ASSERT(Binary.WriteI64BE(body, i, report.stage)); ASSERT(Binary.WriteI64BE(body, i, report.reason));
+  ASSERT(Binary.WriteI64BE(body, i, report.closeReason)); ASSERT(Binary.WriteI64BE(body, i, report.cleanupReason));
+  ASSERT(Binary.WriteI64BE(body, i, report.publication)); ASSERT(Binary.WriteI64BE(body, i, report.errorAt))
+RETURN Send(header, Frames.Size) & Send(body, Frames.ReportSize)
+END Answer;
+
+(* ---- Jobs. Each returns FALSE when the program is gone, and then nothing is left half done. ---- *)
+
+PROCEDURE Note(VAR report: Files.Report; stage, reason: INTEGER);
+BEGIN report.stage := stage; report.reason := reason
+END Note;
+
+PROCEDURE Opened(status: INTEGER; VAR f: Files.File; VAR report: Files.Report);
+BEGIN
+  IF status # IO.Ok THEN
+    Note(report, Files.Open, Files.Reason(f)); IF report.reason = Files.InvalidPath THEN report.stage := Files.Validate END
+  END
+END Opened;
+
+(* The first failure is the one to report. *)
+PROCEDURE Close(VAR f: Files.File; VAR status: INTEGER; VAR report: Files.Report);
+VAR closed: INTEGER;
+BEGIN
+  closed := Files.Close(f);
+  IF closed # IO.Ok THEN
+    report.closeReason := Files.Reason(f);
+    IF status = IO.Ok THEN status := closed; Note(report, Files.Closing, report.closeReason) END
+  END
+END Close;
+
+(* Send up to `most` bytes from where the file is, in pieces. If `whole`, it is a failure when there are more. *)
+PROCEDURE Pump(VAR f: Files.File; id, most: INTEGER; whole: BOOLEAN; VAR total: INTEGER; VAR report: Files.Report; VAR alive: BOOLEAN): INTEGER;
+VAR used, room, n, status: INTEGER;
+BEGIN
+  WHILE alive & (status = IO.Ok) & (whole OR (total < most)) DO
+    room := most - total; IF room > LEN(block) - used THEN room := LEN(block) - used END;
+    IF room = 0 THEN
+      (* Is this the end? The block is empty now, because it was sent when it was full or when nothing more is allowed. *)
+      status := Files.ReadSome(f, block, 0, 1, n);
+      IF status = IO.Ok THEN Note(report, Files.Read, Files.TooLarge); status := IO.Failed END
+    ELSE
+      status := Files.ReadSome(f, block, used, room, n);
+      IF status = IO.Ok THEN
+        INC(used, n); INC(total, n); IF (used = LEN(block)) OR (total = most) THEN alive := Piece(id, used); used := 0 END
+      END
+    END
+  END;
+  IF status = IO.End THEN status := IO.Ok; alive := alive & Piece(id, used)
+  ELSIF (status # IO.Ok) & (report.reason = Files.None) THEN Note(report, Files.Read, Files.Reason(f))
+  END
+RETURN status
+END Pump;
+
+PROCEDURE Read(path: STRING; job: Frames.Frame): BOOLEAN;
+VAR f: Files.File; report: Files.Report; status, total: INTEGER; alive: BOOLEAN;
+BEGIN
+  alive := TRUE; report.errorAt := -1;
+  IF (job.kind = Frames.ReadAll) & (job.a < 0) THEN status := IO.Failed; Note(report, Files.Validate, Files.InvalidLimit)   (* as IO.Files.ReadAll does *)
+  ELSE status := Files.OpenRead(f, path); Opened(status, f, report)
+  END;
+  IF status = IO.Ok THEN
+    IF job.kind = Frames.ReadAll THEN status := Pump(f, job.id, job.a, TRUE, total, report, alive)
+    ELSE
+      status := Files.Seek(f, job.a);
+      IF status = IO.Ok THEN status := Pump(f, job.id, job.b, FALSE, total, report, alive)
+      ELSE Note(report, Files.Read, Files.Reason(f))
+      END
+    END;
+    Close(f, status, report)
+  END;
+  IF status # IO.Ok THEN total := 0 END
+RETURN alive & Answer(job.id, status, total, report)
+END Read;
+
+(* The data goes into a new file beside the old one while it comes. If it does not come whole, that file is removed. *)
+PROCEDURE Replace(path: STRING; job: Frames.Frame): BOOLEAN;
+VAR ticket: Files.Replacement; f: Files.File; report, ignored: Files.Report; part: Bytes.Range; status, left, n: INTEGER; alive, begun: BOOLEAN;
+BEGIN
+  status := Files.BeginReplace(ticket, f, path, report); begun := status = IO.Ok; left := job.b; alive := TRUE;
+  WHILE alive & (left > 0) DO
+    part.count := left; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    alive := Receive(block, part.count); DEC(left, part.count);
+    IF alive & (status = IO.Ok) THEN status := Files.WriteAllRange(f, block, part, n) END
+  END;
+  IF begun & ~alive THEN status := Files.CancelReplace(ticket, ignored)
+  ELSIF begun & (job.a = 1) THEN status := Files.FinishDurable(ticket, report)   (* It reports a write that failed before. *)
+  ELSIF begun THEN status := Files.FinishReplace(ticket, report)
+  END;
+  IF status = IO.Ok THEN n := job.b ELSE n := 0 END
+RETURN alive & Answer(job.id, status, n, report)
+END Replace;
+
+(* Nothing is written before all of the data is here. *)
+PROCEDURE Append(path: STRING; job: Frames.Frame): BOOLEAN;
+VAR f: Files.File; report: Files.Report; part: Bytes.Range; status, n: INTEGER; alive: BOOLEAN;
+BEGIN
+  alive := Receive(block, job.b); report.errorAt := -1;
+  IF alive THEN
+    status := Files.OpenAppend(f, path); Opened(status, f, report);
+    IF status = IO.Ok THEN
+      part.count := job.b; status := Files.WriteAllRange(f, block, part, n);
+      IF status # IO.Ok THEN Note(report, Files.Write, Files.Reason(f))
+      ELSIF job.a = 1 THEN
+        status := Files.Sync(f); IF status # IO.Ok THEN Note(report, Files.Durability, Files.Reason(f)) END
+      END;
+      Close(f, status, report)
+    END
+  END
+RETURN alive & Answer(job.id, status, n, report)
+END Append;
+
+(** Do jobs until the program ends or closes its helpers. *)
+PROCEDURE Work*;
+VAR header: Frames.Header; job: Frames.Frame; name: BYTES; path: STRING; at: INTEGER; ok: BOOLEAN;
+BEGIN
+  Frames.Put(header, Frames.Hello, 0, 0, 0, 0); ok := Send(header, Frames.Size);
+  WHILE ok & Receive(header, Frames.Size) DO
+    ok := Frames.Get(header, job) & (job.kind >= Frames.Read) & (job.kind <= Frames.Append) & Receive(block, job.length);
+    IF ok THEN ASSERT(Managed.Freeze(block, job.length, name) = Managed.Ok); ok := Text.Decode(name, path, at) = 0 END;
+    IF ok THEN
+      IF job.kind = Frames.Replace THEN ok := Replace(path, job)
+      ELSIF job.kind = Frames.Append THEN ok := Append(path, job)
+      ELSE ok := Read(path, job)
+      END
+    END
+  END
+END Work;
+END AsyncIO.Files.Helper.

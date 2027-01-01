@@ -1,0 +1,9 @@
+(* Runs the case whose name is given. See ../check.capt. *)
+MODULE Main;
+IMPORT Again, Cases, Crew, Jobs, Pairs, Process;
+PROCEDURE main(): INTEGER;
+VAR name: STRING; code: INTEGER;
+BEGIN ASSERT(Process.Argument(0, name) = Process.Ok); IF ~Cases.Run(name) & ~Again.Run(name) & ~Jobs.Run(name) & ~Pairs.Run(name) & ~Crew.Run(name) THEN code := 2 END
+RETURN code
+END main;
+END Main.

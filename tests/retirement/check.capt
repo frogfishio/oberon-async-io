@@ -1,0 +1,319 @@
+;; What happens when the system refuses to change or to end the watching of a socket or a pipe (status 6 of Host.Events)? Then it can still watch it, or
+;; not any more, and only the system knows. What if a task waits for something else, and only then happens what it waited for before? And what does
+;; AsyncIO.Files do when a helper hangs, ends, or talks nonsense? Runs src with a private copy of the library in which Host.Events, Host.Workers,
+;; Host.Console, the IO.Files of the helpers, the sockets and the clock are those of src. That keeps the record of the host and the watch of the system
+;; apart, so a test decides what a refusal leaves, and each time and each call is known exactly. Nothing is changed in the repository, no socket is opened,
+;; and no process is started.
+;;
+;;   captain build tests/retirement/check.capt -o check.capb
+;;   captain run check.capb retirement repository="$PWD" packages="$PWD/.." oberon="$(command -v oberon)" scratch=/tmp options= --allow-exec --allow-write /tmp
+;;
+;; `faults` in the place of `retirement`, with `part=1 parts=1`, takes one safeguard after the other out of the copy; then the case that is named with it must
+;; fail. That takes a while. With parts=6, run it with part=1 to part=6, one beside the other: each of the six takes every sixth one, so none is left out.
+;; `packages`: the folder with oberon-stdlib, oberon-async and oberon-reactor. `options`: what the compiler gets, such as --release, or nothing.
+;; It fails with an exit status other than 0, and says why before.
+module Oberon::AsyncIORetirement.
+
+struct Edit { from: Text, to: Text }.
+;; Without this safeguard, this case fails.
+struct Fault { from: Text, to: Text, fails: Text }.
+
+;; The same for the files, which are named without their folders: F is Files.ob, H is Helper.ob.
+struct Planted { of: Text, from: Text, to: Text, fails: Text }.
+
+place at: Text -> Path [ (Path parse: at) ifOk: [ :p | ret p ] ifFail: [ :e | ]. ret "/not-a-path"#path. ].
+read path: Text -> Text [ ret ((readFileText path: (place at: path) maxBytes: 16MiB) content). ].
+write path: Text content: Text -> Text [ x := createFileText path: (place at: path) content: content. ret "". ].
+
+;; Run a program. "" if it ended with 0, else what it said.
+step program: Text args: List[Text] -> Text [
+  o := exec program: (place at: program) args: args timeout: 2min stdoutLimit: 16MiB stderrLimit: 16MiB checkExit: false.
+  (o success) ifTrue: [ ret "" ].
+  ret (((program append: " ended with ") append: (Text from: (o exitCode))) append: ": ") append: (((o stdout) append: (o stderr)) trimmed).
+].
+
+;; `text` with the edits, each of which must fit exactly once, or a text that starts with "!".
+edited text: Text edits: List[Edit] -> Text [
+  edits forEach: [ :e |
+    (((text splitOn: (e from)) count) = 2) ifFalse: [ ret ("!not exactly once in the library: " append: (e from)) ].
+    text := text replace: (e from) with: (e to). ].
+  ret text.
+].
+
+both of: Text -> List[Edit] [
+  ret #(
+    Edit { from: "IMPORT Async, IO, Host,", to: "IMPORT Async, IO," },
+    Edit { from: "E := Host.Events", to: "E := Fake" },
+    Edit { from: "W := Host.Workers", to: "W := FakeWorkers" },
+    Edit { from: "N := Host.Net", to: "N := FakeNet" },
+    Edit { from: "U := Host.UDP", to: "U := FakeUDP" },
+    Edit { from: "TCP := Net.TCP", to: "TCP := FakeTCP" },
+    Edit { from: "UDP := Net.UDP", to: "UDP := FakeUDP" },
+    Edit { from: "Host.Monotonic()", to: "E.Monotonic()" },
+    ;; So a poller can be full.
+    Edit { from: "MaxWaits = Async.MaxCapacity;", to: "MaxWaits = 32;" }
+  ).
+].
+
+files of: Text -> List[Edit] [
+  ret #(
+    Edit { from: "H := Host.Workers", to: "H := FakeWorkers" },
+    Edit { from: "E := Host.Events", to: "E := Fake" },
+    Edit { from: "Children := Host.Children", to: "Children := FakeChildren" }
+  ).
+].
+
+safeguards of: Text -> List[Fault] [
+  ret #(
+    ;; A refused removal frees the place.
+    Fault { from: "  IF (status = IO.Ok) OR (status = IO.InvalidRange) OR (status = IO.Closed) THEN\n", to: "  IF TRUE THEN\n", fails: "removal refused for ever, watch gone" },
+    ;; What is still watched is remembered as before, so a new wait is accepted without asking.
+    Fault { from: "  ELSE p.places[place].interest := 0\n", to: "  ELSE\n", fails: "AwaitAgain, refused for ever, watch gone" },
+    ;; After a refused change nobody looks after the other task.
+    Fault { from: "        IF status # IO.Ok THEN Change(p, tasks, place, Wanted(p.places[place])) END\n", to: "", fails: "writer refused, reader's watch gone" },
+    Fault { from: "        IF status # IO.Ok THEN Change(p, tasks, place, Wanted(p.places[place])) END\n", to: "", fails: "UDP socket refused, watch gone" },
+    Fault { from: "        IF status # IO.Ok THEN Change(p, tasks, place, Wanted(p.places[place])) END\n", to: "", fails: "handle refused, watch gone" },
+    ;; A listener is accepted, although nobody can say whether it is watched.
+    Fault { from: "THEN status := IO.Failed   (* It could not", to: "THEN status := IO.Ok   (* It could not", fails: "AwaitAgain for a listener" },
+    ;; It is called busy, or a busy one Broken.
+    Fault { from: "search := search OR (p.places[i].key # 0)", to: "search := search OR FALSE & (p.places[i].key # 0)", fails: "listener refused for ever, watch gone" },
+    Fault { from: "search := p.given.kind # Listener;", to: "search := TRUE;", fails: "listener busy, a stream refused" },
+    ;; What was left is only tried again when it is ready; or room is only made for others.
+    Fault { from: "  IF p.places[place].key # 0 THEN\n    IF Remove", to: "  IF (p.places[place].key # 0) & (p.places[place].interest # 0) THEN\n    IF Remove", fails: "capacity, watch gone" },
+    Fault { from: "  IF (p.free < 0) & (p.high = MaxWaits) THEN", to: "  IF FALSE THEN", fails: "room is found at once" },
+    ;; An old event is taken for one of the new socket.
+    Fault { from: "  ELSIF p.places[place].key # key THEN", to: "  ELSIF p.places[place].key = 0 THEN", fails: "late event, place reused" },
+    ;; Next looks again and again without an end.
+    Fault { from: "    ELSIF p.turns >= Rounds THEN events := Refusing\n", to: "", fails: "unrelated work goes on" },
+    Fault { from: "THEN useless := TRUE   (* It is not", to: "THEN   (* It is not", fails: "new wait refused, watched all the same" },
+    Fault { from: "IF p.barren >= 2 * p.marked THEN", to: "IF p.barren = 1 THEN", fails: "one that was passed over is not ready any more" },
+    Fault { from: "    IF p.places[place].tried # p.looks THEN p.places[place].tried := p.looks; TakeOut", to: "    IF TRUE THEN p.places[place].tried := p.looks; TakeOut", fails: "tries are bounded" },
+    ;; It looks too shortly, or takes data for late that came while it looked.
+    Fault { from: "    ELSIF p.turns >= Rounds THEN", to: "    ELSIF p.barren > 0 THEN", fails: "many new waits refused, watched all the same" },
+    Fault { from: "    ELSIF p.turns >= Rounds THEN", to: "    ELSIF p.barren > Rounds THEN", fails: "many new waits refused, watched all the same" },
+    Fault { from: "IF events = Refusing THEN now := since ELSE", to: "IF FALSE THEN now := since ELSE", fails: "ready at the deadline, while others are passed over" },
+    ;; It says Broken while others are due.
+    Fault { from: " & (events # IO.WouldBlock) & (events # Refusing)\n", to: " & (events # IO.WouldBlock)\n", fails: "a server goes on, refused for ever" },
+    ;; It waits with the set in which something is ready.
+    Fault { from: "IF (events = Refusing) OR (poller.waiting = 0) THEN", to: "IF events = Refusing THEN", fails: "sleepers only" },
+    Fault { from: "IF (events = Refusing) OR (poller.waiting = 0) THEN", to: "IF poller.waiting = 0 THEN", fails: "job beside a refusal" },
+    ;; It waits for the time alone, and forgets the sockets, or does not ask again.
+    Fault { from: "            IF events = Refusing THEN wake := Earlier(wake, now + Pause) END;\n", to: "", fails: "refused while Next waits" },
+    Fault { from: "Earlier(wake, now + Pause)", to: "Earlier(wake, now + 5 * Pause)", fails: "ready while Next waits beside a refusal" },
+    Fault { from: " INC(p.looks);", to: "", fails: "refused while Next waits" },
+    ;; The second set keeps what it refused to give back, or is lost, or its failure is not seen.
+    Fault { from: "p.stuck := (found < 0) OR (status = IO.Failed)", to: "p.stuck := FALSE", fails: "probe refused" },
+    Fault { from: "p.given, side + 1, 1); p.stuck := status = IO.Failed;\n", to: "p.given, side + 1, 1);\n", fails: "second set does not take it in" },
+    Fault { from: "        IF (status = IO.Ok) OR (status = IO.Failed) THEN found := place END\n", to: "        IF status = IO.Ok THEN found := place END\n", fails: "unrelated work goes on" },
+    Fault { from: "THEN status := E.Close(p.probe); p.probe := fresh", to: "THEN p.probe := fresh", fails: "removal refused for ever, watch gone" },
+    Fault { from: "  Renew(p); status", to: "  status", fails: "sleepers only, no second set" },
+    Fault { from: "; IF (status = IO.Ok) & (p.barren > 0) THEN status := IO.Failed END END", to: " END", fails: "nothing to wait for the time with" },
+    ;; Open or Close lose a set, or say something else than what happened.
+    ;; What the old second set says is taken for news, or it is never made anew, or it is left open.
+    Fault { from: "IF Remove(p.probe, p.places[place].what) = IO.Closed THEN", to: "IF Remove(p.probe, p.places[place].what) # IO.InvalidRange THEN", fails: "old second set, silent" },
+    Fault { from: "status := Poll(p, tasks, Until(time, Now())); IF (status = IO.Ok) & (p.barren > 0) THEN status := IO.Failed END END", to: "status := IO.Failed END", fails: "old second set, ready" },
+    Fault { from: "IF (status = IO.Ok) & (p.barren > 0) THEN status := IO.Failed END END", to: "IF status = IO.Ok THEN status := IO.Failed END END", fails: "both ready, and data comes" },
+    Fault { from: "tasks, Until(time, Now()))", to: "tasks, Until(time, now))", fails: "old second set, ready" },
+    Fault { from: "; IF (status = IO.Ok) & (p.barren > 0) THEN status := IO.Failed END END", to: " END", fails: "old second set and the first, both ready" },
+    Fault { from: "p.probe := fresh; p.stuck := FALSE END", to: "p.probe := fresh END; p.stuck := FALSE", fails: "old second set, ready" },
+    Fault { from: "THEN status := E.Close(p.probe); p.probe := fresh", to: "THEN p.probe := fresh", fails: "no room for a new second set" },
+    Fault { from: "status := E.Close(poller.probe); IF S", to: "poller.probe.id := 0; IF S", fails: "no room for a new second set, and Close" },
+    Fault { from: "status := E.Close(poller.probe); IF S", to: "poller.probe.id := 0; IF S", fails: "Close, the first set fails" },
+    Fault { from: "IF S.FromHost(E.Close(poller.set)) = IO.Ok THEN", to: "IF (status = 0) & (S.FromHost(E.Close(poller.set)) = IO.Ok) THEN", fails: "Close, the second set fails" },
+    Fault { from: "S.FromHost(E.Close(poller.set)) = IO.Ok THEN", to: "E.Close(poller.set) >= 0 THEN", fails: "Close, the first set fails" },
+    Fault { from: "THEN status := E.Close(poller.set); status := Broken", to: "THEN poller.set.id := 0; status := Broken", fails: "Open without a second set, close fails" }
+  ).
+].
+
+planted of: Text -> List[Planted] [
+  ret #(
+    ;; A row of the table of jobs is cut, so that an old wait is not found any more.
+    Planted { of: "F", from: "    IF at # NIL THEN at.peer := job.peer END\n", to: "    IF at # NIL THEN at.peer := NIL END\n", fails: "jobs in one row of the table" },
+    ;; An Append that is done later is said not to be.
+    Planted { of: "F", from: "Writes(job) & ((s.crew[k].sent > 0) OR (s.crew[k].state = Sending)) THEN value", to: "Writes(job) & (s.crew[k].sent > 0) THEN value", fails: "a job that is handed over, and nothing of it sent" },
+    ;; A place that the host does not know any more is never free again.
+    Planted { of: "A", from: "(status = IO.Ok) OR (status = IO.InvalidRange) OR (status = IO.Closed) THEN\n    p.places", to: "(status = IO.Ok) OR (status = IO.Closed) THEN\n    p.places", fails: "changes refused, and the stream is not known any more" },
+    ;; Memory is not given back.
+    Planted { of: "F", from: "    FREE(s.crew[k].io)\n", to: "", fails: "open and closed again and again" },
+    Planted { of: "F", from: "Untie(s, job); FREE(job); DEC(s.jobs)", to: "Untie(s, job); DEC(s.jobs)", fails: "open and closed again and again" },
+    ;; A wait that somebody has ended goes on beside the next one.
+    Planted { of: "A", from: "    IF status = Async.Ok THEN Arrive(poller, tasks, step.id) END\n", to: "", fails: "all pairs of waits, resumed by somebody" },
+    Planted { of: "F", from: "IF ~job.done THEN Desert(s, job) ELSE", to: "IF ~job.done THEN ELSE", fails: "all pairs of waits, resumed by somebody" },
+    Planted { of: "F", from: "ELSE Untie(s, job); job.task := 0;", to: "ELSE", fails: "all pairs of waits, deadline over" },
+    ;; Next waits for a helper although nobody waits for its job, or not for a socket beside it.
+    Planted { of: "A", from: "(poller.waiting <= own) THEN status := Idle", to: "(poller.waiting = 0) THEN status := Idle", fails: "a helper hangs, and nobody waits" },
+    Planted { of: "F", from: " & (s.crew[k].wake < 0) & (Async.Status(tasks, s.crew[k].task) = Async.Waiting) THEN INC(own) END", to: " THEN INC(own) END", fails: "a socket beside a helper that is not watched" },
+    ;; It looks all the time because a time is over that nobody waits for.
+    Planted { of: "F", from: "(s.crew[k].job # NIL) & Wanted(tasks, s.crew[k].job) THEN wanted", to: "(s.crew[k].job # NIL) THEN wanted", fails: "a helper hangs, and nobody waits" },
+    ;; The data is not brought to the disk, or its failure is not told.
+    Planted { of: "H", from: "status := Files.Sync(f); IF status # IO.Ok THEN Note(report, Files.Durability, Files.Reason(f)) END", to: "", fails: "the calls of each job" },
+    Planted { of: "H", from: "status := Files.FinishDurable(ticket, report)", to: "status := Files.FinishReplace(ticket, report)", fails: "the calls of each job" },
+    Planted { of: "F", from: "ASSERT(Binary.ReadI64BE(body, i, report.closeReason));", to: "INC(i, 8);", fails: "the report of each failure" },
+    ;; A task takes the result of another one.
+    Planted { of: "F", from: "(s.current = NIL) OR (s.current.task # step.id) THEN", to: "s.current = NIL THEN", fails: "whose result it is" },
+    ;; A helper stays too long, or not long enough, or is killed because the system refuses to watch its pipe.
+    Planted { of: "F", from: "Grace = 1000;", to: "Grace = 100000;", fails: "how long a helper may stay" },
+    Planted { of: "F", from: "StartLimit = 30000;", to: "StartLimit = 3000;", fails: "how long a helper may stay" },
+    Planted { of: "F", from: "w.pause := 1 ELSE Nap(w, tasks, step) END", to: "w.pause := 1 ELSE w.killed := FALSE; w.until := 0; w.state := Leaving; Nap(w, tasks, step) END", fails: "the pipes of a helper are not watched" },
+    ;; The look ends before all had their turn.
+    ;; Every event counts as useless, or a useful one does not begin a new count, so the look ends before the last one had its turn.
+    Planted { of: "A", from: "    useless := p.places[place].key = key\n", to: "    useless := TRUE\n", fails: "many are passed over, and one comes after each" },
+    Planted { of: "A", from: "  IF ~useless THEN p.barren := 0; p.marked := 0", to: "  IF FALSE THEN p.barren := 0; p.marked := 0", fails: "many are passed over, and one comes after each" },
+    ;; A handle that can never be ready is accepted, and its task waits for ever where the system does not refuse it. Or one that can be is refused.
+    Planted { of: "A", from: "    ELSIF status = HostOther THEN\n", to: "    ELSIF FALSE THEN\n", fails: "handles that can never be ready" },
+    Planted { of: "A", from: "IF side = Reading THEN wrong := status = HostOk\n", to: "IF side = Reading THEN\n", fails: "handles that can never be ready" },
+    Planted { of: "A", from: "none, 0, 0, n) = HostOk THEN wrong := TRUE", to: "none, 0, 0, n) = HostOk THEN", fails: "handles that can never be ready" },
+    Planted { of: "A", from: "wrong := N.Port(what.handle, n) = HostOk ", to: "wrong := FALSE ", fails: "handles that can never be ready" },
+    ;; The question takes something away: the status of a child that has ended, or the answer of a connection.
+    Planted { of: "A", from: "RETURN (what.kind = Handle) & (W.", to: "RETURN (what.kind = Handle) & (W.Reap(what.handle, n) # HostOk) & (W.", fails: "a child or a connection" },
+    Planted { of: "A", from: "RETURN (what.kind = Handle) & (W.", to: "RETURN (what.kind = Handle) & (N.Finish(what.handle) # HostOk) & (W.", fails: "a child or a connection" },
+    ;; A connection is taken for a child, because one side is named first, or there is an error; or a guess is made when the system does not let us ask.
+    Planted { of: "A", from: "& Answers(flags) THEN verdict := Answered", to: "& FALSE THEN verdict := Answered", fails: "a child or a connection" },
+    Planted { of: "A", from: "RETURN ODD(flags DIV 2) OR ODD(flags DIV 4)", to: "RETURN ODD(flags DIV 2)", fails: "a child or a connection" },
+    ;; A child is taken for a connection, or nobody is told that it has ended, or the one who waits for its end is not watched any more.
+    Planted { of: "A", from: "      interest := Union(interest, Wanted(p.places[place])); Narrow", to: "      Narrow", fails: "a child or a connection" },
+    Planted { of: "A", from: "what, Writing + 1, 1); p.stuck := status = IO.Failed;", to: "what, Writing + 1, 1);", fails: "a child, not taken in by the second set" },
+    Planted { of: "A", from: "p.stuck := Remove(p.probe, p.places[place].what) # IO.Ok", to: "status := Remove(p.probe, p.places[place].what)", fails: "a child, not given back by the second set" },
+    Planted { of: "A", from: "; IF p.unsure THEN need := 3 END;", to: ";", fails: "a child or a connection" },
+    Planted { of: "A", from: "    verdict := Withheld; Renew(p);", to: "    verdict := Settled; Renew(p);", fails: "a child, not taken in by the second set" },
+    Planted { of: "A", from: "    verdict := Withheld; Renew(p);", to: "    verdict := Child; Renew(p);", fails: "a child, and the second set does not wait" },
+    Planted { of: "A", from: " OR (verdict = Withheld) & (p.places[place].asked >= Tries);", to: ";", fails: "a child, not taken in by the second set" },
+    Planted { of: "A", from: " & ((side = Reading) OR (verdict # Withheld))", to: "", fails: "a child, not taken in by the second set" },
+    Planted { of: "A", from: "IF verdict = Withheld THEN useless := TRUE ELSE status := Around END", to: "status := Around", fails: "a child, not taken in by the second set" },
+    Planted { of: "A", from: "IF p.places[place].tried # p.looks THEN p.places[place].tried := p.looks; verdict", to: "IF TRUE THEN verdict", fails: "a child, not taken in by the second set" },
+    Planted { of: "A", from: "THEN TakeOut(p, i); status := Broken ELSE", to: "THEN ELSE", fails: "a child, not watched to read, too" },
+    Planted { of: "A", from: "THEN TakeOut(p, i); status := Broken ELSE", to: "THEN status := Broken ELSE", fails: "a child, not watched to read, too" },
+    Planted { of: "A", from: "    IF p.places[place].doubt & (p.places", to: "    IF FALSE & (p.places", fails: "a child or a connection" },
+    ;; A script is started, and the program that it starts could start it again.
+    Planted { of: "H", from: "script := ~scripts & (block[0] = ORD(\"#\"))", to: "script := FALSE & (block[0] = ORD(\"#\"))", fails: "what is not started" },
+    Planted { of: "F", from: "ELSIF ~held & ~Helper.Holds(program, FALSE) THEN", to: "ELSIF program = \"\" THEN", fails: "what is not started" },
+    ;; A program without a name is started. A file that only begins with "#" is taken for a script.
+    Planted { of: "F", from: "program, program # \"\")", to: "program, TRUE)", fails: "what is not started" },
+    Planted { of: "H", from: " & (block[1] = ORD(\"!\"))", to: "", fails: "what is not started" },
+    ;; Close looks for the end of a helper without rest, or too late.
+    ;; A helper that does not end is killed too late, or never.
+    Planted { of: "F", from: " IF k < nap THEN nap := k END", to: "", fails: "Close rests until a helper ends" },
+    Planted { of: "F", from: "IF ~killed & (until >= 0) & (AsyncIO.Now() >= until) THEN", to: "IF ~killed & ~timed & (AsyncIO.Now() >= until) THEN", fails: "Close rests until a helper ends" },
+    Planted { of: "F", from: "ELSIF rc # Again THEN IF nap", to: "ELSIF ~timed THEN IF nap", fails: "Close rests until a helper ends" },
+    ;; The second one who waits for a child has only the tries that the first one left; and what was tried once is never tried again.
+    Planted { of: "A", from: "; p.places[place].asked := 0 END", to: " END", fails: "a second one writes to a child" },
+    Planted { of: "A", from: "INC(p.looks);", to: "", fails: "a child that is not given back, and waited for again" },
+    Planted { of: "F", from: "IF k IN named THEN nap := Soon END", to: "", fails: "Close rests until a helper ends" },
+    Planted { of: "F", from: "INCL(named, cookie - 1); rc := E.Remove(set, s.crew[cookie - 1].child)", to: "INCL(named, cookie - 1)", fails: "Close rests until a helper ends" },
+    Planted { of: "F", from: "    present := 0; IF blind THEN nap := Soon", to: "    present := 0; IF TRUE THEN nap := Soon", fails: "Close rests until a helper ends" },
+    Planted { of: "F", from: "    present := 0; IF blind THEN nap := Soon", to: "    present := 0; IF FALSE THEN nap := Soon", fails: "Close rests until a helper ends" },
+    Planted { of: "A", from: "Rounds = 3;", to: "Rounds = 1;", fails: "a refused one is named twice in each round" },
+    Planted { of: "A", from: "Rounds = 3;", to: "Rounds = 2;", fails: "a refused one is named again and again" }
+  ).
+].
+
+names of: Text -> List[Text] [
+  found := List empty: Text.
+  (of splitOn: "IF name = \"") forEach: [ :part | (part contains: "\" THEN") ifTrue: [ found := found push: ((part splitOn: "\" THEN") at: 0) ]. ].
+  ret found.
+].
+
+;; Build src with this library, already edited, in the folder `at`. "" or what went wrong.
+assemble at: Text library: Text jobs: Text helper: Text repository: Text packages: Text oberon: Text options: List[Text] -> Text [
+  (library startsWith: "!") ifTrue: [ ret library ].
+  (jobs startsWith: "!") ifTrue: [ ret jobs ].
+  (helper startsWith: "!") ifTrue: [ ret helper ].
+  bad := step program: "rm" args: #( "-rf", at ).
+  (bad = "") ifFalse: [ ret bad ].
+  bad := step program: "mkdir" args: #( "-p", (at append: "/src/library") ).
+  (bad = "") ifFalse: [ ret bad ].
+  #( "stdlib", "async", "reactor" ) forEach: [ :name |
+    bad := step program: "cp" args: #( "-R", (((packages append: "/oberon-") append: name) append: "/src"), ((at append: "/src/") append: name) ).
+    (bad = "") ifFalse: [ ret bad ]. ].
+  bad := step program: "cp" args: #( "-R", (repository append: "/tests/retirement/src"), (at append: "/src/main") ).
+  (bad = "") ifFalse: [ ret bad ].
+  bad := step program: "cp" args: #( "-R", (repository append: "/src/AsyncIO"), (at append: "/src/library/AsyncIO") ).
+  (bad = "") ifFalse: [ ret bad ].
+  bad := step program: "rm" args: #( (at append: "/src/library/AsyncIO/Files.ob"), (at append: "/src/library/AsyncIO/Files/Helper.ob") ).
+  (bad = "") ifFalse: [ ret bad ].
+  write path: (at append: "/src/library/AsyncIO.ob") content: library.
+  write path: (at append: "/src/library/AsyncIO/Files.ob") content: jobs.
+  write path: (at append: "/src/library/AsyncIO/Files/Helper.ob") content: helper.
+  write path: (at append: "/gritpack.toml") content: "[package]\nname = \"retirement\"\nversion = \"1.0.0\"\ndialect = \"oberon/07z\"\nencoding = \"source/utf8\"\nfiles = [\"src/**\"]\n".
+  ;; So little memory that a leak in "open and closed again and again" uses it up.
+  args := #( "build", at, "--root-file", "src/main/Main.ob", "-q", "--heap-size=16M", "-o", (at append: "/test") ).
+  options forEach: [ :o | args := args push: o ].
+  ret step program: oberon args: args.
+].
+
+;; Run all cases. The names of those that fail, each in a line, or a text that starts with "!" if one ended in another way than by an assertion.
+failing at: Text cases: List[Text] -> Text [
+  out := "".
+  cases forEach: [ :name |
+    o := exec program: (place at: (at append: "/test")) args: #( name ) timeout: 3min stdoutLimit: 1MiB stderrLimit: 1MiB checkExit: false.
+    (o success) ifFalse: [
+      (((o stderr) contains: "assertion failed") | ((o stderr) contains: "arena exhausted")) ifFalse: [ ret ((("!" append: name) append: ": ") append: ((o stdout) append: (o stderr))) ].
+      out := (out append: name) append: "\n". ]. ].
+  ret out.
+].
+
+;; `text`, with the fault if it is one for this file.
+with f: Planted name: Text text: Text -> Text [
+  ((f of) = name) ifFalse: [ ret text ].
+  ret edited text: text edits: #( Edit { from: (f from), to: (f to) } ).
+].
+
+;; `part` 0: the cases without a fault. Otherwise the faults of this part.
+judge part: i32 parts: i32 at: Text repository: Text packages: Text oberon: Text options: List[Text] -> Text [
+  cases := List empty: Text.
+  #( "Cases", "Again", "Jobs", "Crew", "Pairs" ) forEach: [ :file |
+    (names of: (read path: (((repository append: "/tests/retirement/src/") append: file) append: ".ob"))) forEach: [ :name | cases := cases push: name ]. ].
+  ((cases count) > 90) ifFalse: [ ret "the cases were not found" ].
+  library := edited text: (read path: (repository append: "/src/AsyncIO.ob")) edits: (both of: "").
+  jobs := edited text: (read path: (repository append: "/src/AsyncIO/Files.ob")) edits: (files of: "").
+  helper := edited text: (read path: (repository append: "/src/AsyncIO/Files/Helper.ob")) edits: #( Edit { from: "C := Host.Console", to: "C := FakeConsole" }, Edit { from: ", Files := IO.Files,", to: ", Files := FakeFiles," }, Edit { from: "Directories := IO.Directories", to: "Directories := FakeDirectories" } ).
+  (part = 0) ifTrue: [
+    bad := assemble at: at library: library jobs: jobs helper: helper repository: repository packages: packages oberon: oberon options: options.
+    (bad = "") ifFalse: [ ret bad ].
+    ret failing at: at cases: cases. ].
+  turn := 0.
+  (safeguards of: "") forEach: [ :f |
+    turn := turn + 1.
+    (turn > parts) ifTrue: [ turn := 1 ].
+    (turn = part) ifTrue: [
+    bad := assemble at: at library: (edited text: library edits: #( Edit { from: (f from), to: (f to) } )) jobs: jobs helper: helper repository: repository packages: packages oberon: oberon options: options.
+    (bad = "") ifFalse: [ ret bad ].
+    said := failing at: at cases: #( (f fails) ).
+    (said = ((f fails) append: "\n")) ifFalse: [ ret (((("not noticed: " append: (f from)) append: " by ") append: (f fails)) append: said) ]. ]. ].
+  (planted of: "") forEach: [ :f |
+    turn := turn + 1.
+    (turn > parts) ifTrue: [ turn := 1 ].
+    (turn = part) ifTrue: [
+    bad := assemble at: at library: (with f: f name: "A" text: library) jobs: (with f: f name: "F" text: jobs) helper: (with f: f name: "H" text: helper) repository: repository packages: packages oberon: oberon options: options.
+    (bad = "") ifFalse: [ ret bad ].
+    said := failing at: at cases: #( (f fails) ).
+    (said = ((f fails) append: "\n")) ifFalse: [ ret ((("not noticed: " append: (f from)) append: " by ") append: (f fails)) append: said ]. ]. ].
+  ret "".
+].
+
+;; A returned Fail would end with 0 here, and a script would take it for a success.
+finish bad: Text -> Result[Text] [
+  (bad = "") ifTrue: [ ret Ok { v: "passed" } ].
+  exec program: "sh"#path args: #( "-c", "echo \"$1\" >&2; exit 1", "sh", bad ) checkExit: true.
+  ret Fail { err: Err { kind: #CheckFailed, message: bad } }.
+].
+
+run part: i32 parts: i32 repository: Text packages: Text oberon: Text scratch: Text options: Text -> Text [
+  words := List empty: Text.
+  (options splitOn: " ") forEach: [ :o | (o = "") ifFalse: [ words := words push: o ]. ].
+  made := exec program: "mktemp"#path args: #( "-d", (scratch append: "/retirement.XXXXXX") ) checkExit: true.
+  at := ((made stdout) trimmed).
+  bad := judge part: part parts: parts at: (at append: "/copy") repository: repository packages: packages oberon: oberon options: words.
+  step program: "rm" args: #( "-rf", at ).
+  ret bad.
+].
+
+export retirement repository: Text packages: Text oberon: Text scratch: Text options: Text -> Result[Text] [
+  ret finish bad: (run part: 0 parts: 1 repository: repository packages: packages oberon: oberon scratch: scratch options: options).
+].
+
+export faults part: i32 parts: i32 repository: Text packages: Text oberon: Text scratch: Text options: Text -> Result[Text] [
+  ((part < 1) | (part > parts)) ifTrue: [ ret finish bad: "part is 1 to parts" ].
+  ret finish bad: (run part: part parts: parts repository: repository packages: packages oberon: oberon scratch: scratch options: options).
+].
+
